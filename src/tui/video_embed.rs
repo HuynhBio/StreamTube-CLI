@@ -71,7 +71,7 @@ pub fn detect_embed_support() -> EmbedSupport {
             .is_some();
         let has_display = std::env::var_os("DISPLAY").is_some();
         let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        if has_x11_wid && has_display {
+        if has_x11_wid && has_display && !has_wayland {
             EmbedSupport::LinuxX11WindowId
         } else if has_wayland || has_display {
             EmbedSupport::WaylandPipOnly

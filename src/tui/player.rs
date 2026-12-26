@@ -1605,11 +1605,11 @@ impl PlayerSession {
         };
         self.apply_playback_props(&mpv);
         if resume_at > 1.0 {
-            let start_opt = format!("start={resume_at:.2}");
-            let _ = mpv.command(&["loadfile", file_path, "replace", "0", &start_opt]);
+            mpv.set("start", &format!("{resume_at:.2}"));
         } else {
-            let _ = mpv.command(&["loadfile", file_path, "replace"]);
+            mpv.set("start", "none");
         }
+        let _ = mpv.command(&["loadfile", file_path, "replace"]);
         self.paused = false;
         self.sync_os_media();
     }
@@ -1625,27 +1625,22 @@ impl PlayerSession {
             audio_only,
             false,
         );
-        let (proxied_main, proxied_audio) = match selected {
-            Some(streams::PlaybackStream::Hls(url)) => {
-                (proxy::local_hls(url, self.quality, None), None)
+        // Use single EDL / proxied URL + 2-arg `loadfile <url> replace` (matching Stream-Tube-Desktop)
+        // so playback works identically across ALL libmpv versions (0.32..0.40+ on Ubuntu/Debian/Arch/Windows).
+        let source_url = match selected {
+            Some(streams::PlaybackStream::Hls(url)) => Some(proxy::local_hls(url, self.quality, None)),
+            Some(streams::PlaybackStream::Muxed(fmt)) => {
+                Some(proxy::local_url(&fmt.url, fmt.content_length, &fmt.mime))
             }
-            Some(streams::PlaybackStream::Muxed(fmt)) => (
-                proxy::local_url(&fmt.url, fmt.content_length, &fmt.mime),
-                None,
-            ),
-            Some(streams::PlaybackStream::Adaptive(Some(v), audio)) => (
-                proxy::local_url(&v.url, v.content_length, &v.mime),
-                audio.map(|a| proxy::local_url(&a.url, a.content_length, &a.mime)),
-            ),
-            Some(streams::PlaybackStream::Adaptive(None, Some(a))) => (
-                proxy::local_url(&a.url, a.content_length, &a.mime),
-                None,
-            ),
-            _ => {
-                self.error = Some("No compatible media stream found".into());
-                self.loading = false;
-                return;
+            Some(streams::PlaybackStream::Adaptive(video, audio)) => {
+                streams::mpv_source(video, audio, info.length_secs)
             }
+            None => None,
+        };
+        let Some(source_url) = source_url else {
+            self.error = Some("No compatible media stream found".into());
+            self.loading = false;
+            return;
         };
 
         let Some(mpv) = self.ensure_mpv() else {
@@ -1653,19 +1648,12 @@ impl PlayerSession {
         };
         self.apply_playback_props(&mpv);
 
-        let mut opts = Vec::new();
-        if let Some(au) = proxied_audio {
-            opts.push(format!("audio-file={au}"));
-        }
         if resume_at > 1.0 && !info.is_live {
-            opts.push(format!("start={resume_at:.2}"));
-        }
-        if opts.is_empty() {
-            let _ = mpv.command(&["loadfile", &proxied_main, "replace"]);
+            mpv.set("start", &format!("{resume_at:.2}"));
         } else {
-            let joined = opts.join(",");
-            let _ = mpv.command(&["loadfile", &proxied_main, "replace", "0", &joined]);
+            mpv.set("start", "none");
         }
+        let _ = mpv.command(&["loadfile", &source_url, "replace"]);
         self.paused = false;
         self.loading = false;
         self.sync_os_media();
@@ -1774,6 +1762,19 @@ impl PlayerSession {
             Ok(mpv) => {
                 self.mpv = Some(Arc::clone(&mpv));
                 Some(mpv)
+            }
+            Err(_)
+                if matches!(
+                    self.active_mode,
+                    RenderMode::EmbeddedWid | RenderMode::PipWindow
+                ) =>
+            {
+                // Graceful fallback to software InlineTerminal (`vo=libmpv`) if GPU/window VO fails
+                // on a Linux DE or VM without compatible OpenGL/Vulkan context.
+                self.embed = None;
+                self.niri_sync = None;
+                self.active_mode = RenderMode::InlineTerminal;
+                self.ensure_mpv()
             }
             Err(e) => {
                 self.error = Some(format!("libmpv init failed: {e}"));
