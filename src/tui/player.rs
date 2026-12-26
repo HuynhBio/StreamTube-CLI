@@ -695,7 +695,10 @@ impl PlayerSession {
         let resume_at = self.time;
         let was_paused = self.paused;
         self.active_mode = resolved;
+        self.error = None;
         self.inline_grid = None;
+        self.latest_kitty_frame = None;
+        self.last_inline_size = (0, 0);
         self.last_inline_serial = 0;
 
         // Destroy old mpv & embedded surface before recreating for the new mode.
@@ -2153,16 +2156,33 @@ impl PlayerSession {
     }
 
     /// Stops playback and frees `libmpv` and native `--wid` overlay cleanly.
+    /// Rotates `player_id` so any in-flight `MpvEvent::Shutdown` / `EndFile` from the
+    /// previous engine can never kill a newly recreated engine during mode hot-switching.
     pub fn teardown_engine(&mut self) {
         self.save_progress(true);
+        self.player_id = NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed);
         if let Some(embed) = &mut self.embed {
             embed.set_visible(false);
         }
-        self.mpv = None;
-        self.embed = None;
+        let old_mpv = self.mpv.take();
+        let old_embed = self.embed.take();
         self.niri_sync = None;
+        self.inline_grid = None;
         self.latest_kitty_frame = None;
+        self.last_inline_size = (0, 0);
+        self.last_inline_serial = 0;
         idle_inhibit::release();
+
+        if old_mpv.is_some() || old_embed.is_some() {
+            // Drop old mpv first, then its native surface, on a background thread so
+            // tearing down a GPU/Wayland window never stalls the TUI event loop.
+            let _ = std::thread::Builder::new()
+                .name("mpv-teardown".into())
+                .spawn(move || {
+                    drop(old_mpv);
+                    drop(old_embed);
+                });
+        }
     }
 }
 
@@ -2512,6 +2532,18 @@ mod tests {
         sess.clear_ab();
         assert_eq!(sess.ab_a, None);
         assert_eq!(sess.ab_b, None);
+    }
+
+    #[test]
+    fn mode_switch_rotates_player_id_so_stale_shutdown_is_ignored() {
+        let mut mgr = PlayerManager::new(1);
+        let old_pid = mgr.ensure_session_for_tab(1, false).player_id;
+        mgr.ensure_session_for_tab(1, false)
+            .set_render_mode(RenderMode::AudioOnly, false);
+        let new_pid = mgr.ensure_session_for_tab(1, false).player_id;
+        assert_ne!(old_pid, new_pid);
+        // Stale Shutdown event from the torn-down engine must be ignored!
+        assert!(!mgr.route_mpv_event(old_pid, MpvEvent::Shutdown, false));
     }
 
     #[test]
