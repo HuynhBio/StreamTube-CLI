@@ -229,7 +229,7 @@ pub fn start_with_track(video: VideoItem, format: Option<String>, track: Option<
                 },
                 ToastAction {
                     label: translate("Download 360p").to_string(),
-                    kind: ToastActionKind::Download360p(video),
+                    kind: ToastActionKind::Download360p(Box::new(video)),
                 },
             ],
         );
@@ -252,7 +252,7 @@ pub fn start_with_track(video: VideoItem, format: Option<String>, track: Option<
                 },
                 ToastAction {
                     label: translate("Download 360p").to_string(),
-                    kind: ToastActionKind::Download360p(video),
+                    kind: ToastActionKind::Download360p(Box::new(video)),
                 },
             ],
         );
@@ -781,11 +781,10 @@ fn cleanup_ytdlp_partials(dir: &std::path::Path, before_files: &std::collections
                 }
                 let s = fname.to_string_lossy();
                 let path = e.path();
-                if is_partial(&s) || (!final_path.is_empty() && path == std::path::Path::new(final_path)) {
-                    if std::fs::remove_file(&path).is_err() && path.exists() {
+                if (is_partial(&s) || (!final_path.is_empty() && path == std::path::Path::new(final_path)))
+                    && std::fs::remove_file(&path).is_err() && path.exists() {
                         remaining = true;
                     }
-                }
             }
         }
         if !remaining || attempt == 3 {

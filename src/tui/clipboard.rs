@@ -19,11 +19,10 @@ pub fn copy_text(text: &str) -> bool {
         || std::env::var_os("SSH_TTY").is_some()
         || std::env::var_os("SSH_CLIENT").is_some();
 
-    if in_ssh || !ok {
-        if write_osc52(text).is_ok() {
+    if (in_ssh || !ok)
+        && write_osc52(text).is_ok() {
             ok = true;
         }
-    }
     ok
 }
 

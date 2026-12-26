@@ -31,11 +31,11 @@ pub enum PageState {
     Playlist(playlist::PlaylistState),
     Library(library::LibraryState),
     History(library::HistoryState),
-    Watch(watch::WatchState),
-    Shorts(shorts::ShortsState),
+    Watch(Box<watch::WatchState>),
+    Shorts(Box<shorts::ShortsState>),
     Downloads(downloads::DownloadsState),
     Offline(offline::OfflineState),
-    Settings(settings::SettingsState),
+    Settings(Box<settings::SettingsState>),
     Generic,
 }
 
@@ -54,11 +54,11 @@ impl PageState {
             Route::LocalPlaylist(id) => Self::Playlist(playlist::PlaylistState::local(*id)),
             Route::Library => Self::Library(library::LibraryState::new()),
             Route::History => Self::History(library::HistoryState::new()),
-            Route::Watch { id, .. } => Self::Watch(watch::WatchState::new(id.clone())),
-            Route::Shorts(id) => Self::Shorts(shorts::ShortsState::new(id.clone())),
+            Route::Watch { id, .. } => Self::Watch(Box::new(watch::WatchState::new(id.clone()))),
+            Route::Shorts(id) => Self::Shorts(Box::new(shorts::ShortsState::new(id.clone()))),
             Route::Downloads => Self::Downloads(downloads::DownloadsState::default()),
             Route::Offline => Self::Offline(offline::OfflineState::default()),
-            Route::Settings => Self::Settings(settings::SettingsState::default()),
+            Route::Settings => Self::Settings(Box::default()),
         }
     }
 }

@@ -293,11 +293,19 @@ pub struct SettingsState {
     pub browser_login: Option<BrowserSignInUi>,
     /// Status banner message from last import/export/sync action.
     pub status_banner: Option<String>,
+    /// Cached `yt-dlp` binary status (refreshed on page open / rescan, not per-frame).
+    pub cached_ytdlp_status: String,
+    /// Cached `ffmpeg` binary status (refreshed on page open / rescan, not per-frame).
+    pub cached_ffmpeg_status: String,
+    /// Cached offline storage stats (refreshed on page open / rescan, not per-frame).
+    pub cached_storage_stats: offline::StorageStats,
+    /// Cached offline directory path display string.
+    pub cached_offline_dir: String,
 }
 
 impl Default for SettingsState {
     fn default() -> Self {
-        Self {
+        let mut st = Self {
             section: SettingsSection::Appearance,
             search_query: String::new(),
             search_focused: false,
@@ -309,11 +317,24 @@ impl Default for SettingsState {
             oauth_login: None,
             browser_login: None,
             status_banner: None,
-        }
+            cached_ytdlp_status: String::new(),
+            cached_ffmpeg_status: String::new(),
+            cached_storage_stats: offline::StorageStats::default(),
+            cached_offline_dir: String::new(),
+        };
+        st.refresh_env();
+        st
     }
 }
 
 impl SettingsState {
+    /// Refreshes cached filesystem / PATH lookups so `visible_rows()` stays pure & allocation-light.
+    pub fn refresh_env(&mut self) {
+        self.cached_ytdlp_status = streams::ytdlp_path().unwrap_or_else(|| "Not found".into());
+        self.cached_ffmpeg_status = downloads::ffmpeg_path().unwrap_or_else(|| "Not found".into());
+        self.cached_storage_stats = offline::storage_stats();
+        self.cached_offline_dir = offline::offline_dir().to_string_lossy().into_owned();
+    }
     pub fn has_input_focused(&self) -> bool {
         self.search_focused || self.text_edit.is_some() || self.recording_shortcut.is_some()
     }
@@ -470,8 +491,8 @@ impl SettingsState {
                 rows
             }
             SettingsSection::DownloadsAndExternal => {
-                let yt_status = streams::ytdlp_path().unwrap_or_else(|| "Not found".into());
-                let ff_status = downloads::ffmpeg_path().unwrap_or_else(|| "Not found".into());
+                let yt_status = self.cached_ytdlp_status.clone();
+                let ff_status = self.cached_ffmpeg_status.clone();
                 let ext_player = if s.external_player.trim().is_empty() {
                     "Auto / None".to_string()
                 } else {
@@ -502,10 +523,10 @@ impl SettingsState {
                 rows
             }
             SettingsSection::OfflineStorage => {
-                let stats = offline::storage_stats();
+                let stats = &self.cached_storage_stats;
                 vec![
                     row(SettingRowId::OfflineEnabled, t("Offline video viewing").into(), onoff(s.offline_enabled), "Auto-fallback to offline when disconnected"),
-                    row(SettingRowId::PickOfflineDir, t("Offline library folder").into(), offline::offline_dir().to_string_lossy().into_owned(), "Press Enter to pick & migrate folder"),
+                    row(SettingRowId::PickOfflineDir, t("Offline library folder").into(), self.cached_offline_dir.clone(), "Press Enter to pick & migrate folder"),
                     row(SettingRowId::OfflineQuality, t("Offline save quality").into(), offline::quality_label(&s.offline_quality).into(), "360p / 720p / 1080p / Max"),
                     row(SettingRowId::OfflineWarnPercent, t("Disk warning threshold (%)").into(), if s.offline_warn_percent == 0 { "OFF".into() } else { format!("{}%", s.offline_warn_percent) }, "Step ±5% with ←/→ or Enter"),
                     row(SettingRowId::OfflineLockPercent, t("Disk save-lock threshold (%)").into(), if s.offline_lock_percent == 0 { "OFF".into() } else { format!("{}%", s.offline_lock_percent) }, "Blocks new offline saves above threshold"),

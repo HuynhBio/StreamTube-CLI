@@ -295,7 +295,7 @@ pub fn extract_safe_links(description: &str, api_links: &[DescriptionLink]) -> V
     let mut push_url = |label: String, url: String| {
         let trimmed = url
             .trim()
-            .trim_end_matches(|c: char| matches!(c, ')' | ']' | ',' | '.' | ';' | '!' | '?'));
+            .trim_end_matches([')', ']', ',', '.', ';', '!', '?']);
         if trimmed.is_empty() || !http::is_safe_remote_url(trimmed, false) {
             return;
         }

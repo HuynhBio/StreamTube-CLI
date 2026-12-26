@@ -13,6 +13,10 @@
         <Component Id="MainBinaries" Guid="B7F1E9D4-8443-4F26-8B53-42E8382F3D10">
           <File Id="StubeExe" Source="$(var.BinDir)\stube.exe" KeyPath="yes" />
           <File Id="StreamTubeCliExe" Source="$(var.BinDir)\streamtube-cli.exe" />
+          <File Id="LicenseFile" Source="$(var.RepoRoot)\LICENSE" />
+          <?ifdef LibMpvPath ?>
+          <File Id="LibMpvDll" Source="$(var.LibMpvPath)" />
+          <?endif ?>
           <Environment
             Id="PATH"
             Name="PATH"

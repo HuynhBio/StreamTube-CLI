@@ -626,6 +626,7 @@ pub fn render_drawer_overlay(
 
 /// Renders the bottom status bar with context key hints, active image protocol,
 /// theme pill, Vim indicator, and network status.
+#[allow(clippy::too_many_arguments)]
 pub fn render_status_bar(
     frame: &mut Frame<'_>,
     area: Rect,

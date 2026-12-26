@@ -335,8 +335,20 @@ mod windows_impl {
 
     /// Finds the host terminal window (Alacritty, Windows Terminal, WezTerm, or ConHost).
     pub(super) fn find_terminal_hwnd() -> Option<HWND> {
-        // SAFETY: Querying foreground/console window handles is read-only Win32 metadata.
+        // SAFETY: Querying console/foreground window handles is read-only Win32 metadata.
         unsafe {
+            // 1. Prefer a visible console window first (exact match for ConHost / classic terminals
+            //    even if another window briefly has focus at startup).
+            let con = GetConsoleWindow();
+            if !con.0.is_null() && IsWindow(Some(con)).as_bool() && IsWindowVisible(con).as_bool() {
+                let root = GetAncestor(con, GA_ROOT);
+                if !root.0.is_null() {
+                    return Some(root);
+                }
+                return Some(con);
+            }
+            // 2. For ConPTY terminals (Windows Terminal, Alacritty, WezTerm) where GetConsoleWindow()
+            //    is hidden or null, use the active visible top-level foreground window.
             let fg = GetForegroundWindow();
             if !fg.0.is_null() && IsWindow(Some(fg)).as_bool() && IsWindowVisible(fg).as_bool() {
                 let root = GetAncestor(fg, GA_ROOT);
@@ -345,7 +357,7 @@ mod windows_impl {
                 }
                 return Some(fg);
             }
-            let con = GetConsoleWindow();
+            // 3. Last-resort fallback to the console HWND if it exists.
             if !con.0.is_null() && IsWindow(Some(con)).as_bool() {
                 return Some(con);
             }

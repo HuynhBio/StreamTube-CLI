@@ -47,9 +47,11 @@ pub fn quality_short_label(q: &str) -> &'static str {
     }
 }
 
-static OFFLINE_INDEX: std::sync::LazyLock<
-    Mutex<std::collections::HashMap<String, (String, String, VideoItem, Option<String>)>>,
-> = std::sync::LazyLock::new(Default::default);
+type OfflineIndexEntry = (String, String, VideoItem, Option<String>);
+type OfflineIndexMap = std::collections::HashMap<String, OfflineIndexEntry>;
+
+static OFFLINE_INDEX: std::sync::LazyLock<Mutex<OfflineIndexMap>> =
+    std::sync::LazyLock::new(Default::default);
 
 fn sync_index(items: &[OfflineItem]) {
     let mut map = OFFLINE_INDEX.lock();

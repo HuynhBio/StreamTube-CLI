@@ -376,11 +376,12 @@ fn cache_put(id: &str, info: &StreamInfo) {
     c.insert(id.to_string(), (info.clone(), std::time::Instant::now()));
 }
 
+type ShortMetaMap = std::collections::HashMap<String, (Option<String>, Option<i64>)>;
+
 /// Removes a cached entry (e.g. after its URLs failed to play).
 /// Forgets every resolved stream (after switching the playback client).
-fn short_meta_cache() -> &'static parking_lot::Mutex<std::collections::HashMap<String, (Option<String>, Option<i64>)>> {
-    static C: std::sync::OnceLock<parking_lot::Mutex<std::collections::HashMap<String, (Option<String>, Option<i64>)>>> =
-        std::sync::OnceLock::new();
+fn short_meta_cache() -> &'static parking_lot::Mutex<ShortMetaMap> {
+    static C: std::sync::OnceLock<parking_lot::Mutex<ShortMetaMap>> = std::sync::OnceLock::new();
     C.get_or_init(Default::default)
 }
 
@@ -2194,7 +2195,7 @@ pub fn pick_formats<'a>(
             };
             if cands.iter().any(matches_ui_lang) {
                 // dubbed track in the interface language when the original isn't forced
-                cands.retain(|a| matches_ui_lang(&a));
+                cands.retain(|a| matches_ui_lang(a));
             } else {
                 let d: Vec<&StreamFormat> = cands.iter().copied().filter(|a| a.audio_default).collect();
                 if !d.is_empty() {

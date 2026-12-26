@@ -192,7 +192,7 @@ fn tui_snapshots_render_cleanly_across_resolutions_with_zero_idle_cpu_timer() {
         // 3. Shorts vertical frame with side comments
         app.navigate(Route::Shorts(Some("sh000000001".into())));
         if let PageState::Shorts(sh) = &mut app.active_tab_mut().page {
-            *sh = ShortsState::with_channel_context(
+            **sh = ShortsState::with_channel_context(
                 "RustChan".into(),
                 vec![VideoItem {
                     id: "sh000000001".into(),

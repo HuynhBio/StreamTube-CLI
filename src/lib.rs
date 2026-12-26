@@ -16,6 +16,10 @@ pub fn run() {
     // Parse CLI arguments first so `--help`, `--version`, and invalid flag errors
     // return instantly without touching SQLite or user data directories.
     let parsed = cli::Cli::parse();
+    if let Err(msg) = parsed.validate() {
+        eprintln!("error: {msg}");
+        std::process::exit(2);
+    }
 
     // Shell completion generation needs zero storage or network initialization.
     if let Some(cli::Command::Completions { shell }) = &parsed.command {

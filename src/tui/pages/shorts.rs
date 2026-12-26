@@ -483,8 +483,8 @@ fn render_shorts_footer(
     // Row 1: Channel + Subscribe + Views/Date
     if area.height >= 2 {
         let mut meta = vec![format!("@{channel}")];
-        if s.show_shorts_views {
-            if let Some(v) = sess
+        if s.show_shorts_views
+            && let Some(v) = sess
                 .watch_info
                 .as_ref()
                 .map(|w| w.views_text.as_str())
@@ -493,9 +493,8 @@ fn render_shorts_footer(
             {
                 meta.push(v.to_string());
             }
-        }
-        if s.show_shorts_date {
-            if let Some(d) = sess
+        if s.show_shorts_date
+            && let Some(d) = sess
                 .watch_info
                 .as_ref()
                 .map(|w| w.date_text.as_str())
@@ -504,7 +503,6 @@ fn render_shorts_footer(
             {
                 meta.push(d.to_string());
             }
-        }
         let sub_btn_w = if s.shorts_show_subscribe && channel_id.is_some() {
             15u16
         } else {

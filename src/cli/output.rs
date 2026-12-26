@@ -24,7 +24,7 @@ impl OutputConfig {
         }
     }
 
-    pub fn style<'a>(&self, code: &str, text: &'a str) -> String {
+    pub fn style(&self, code: &str, text: &str) -> String {
         if self.color {
             format!("\x1b[{code}m{text}\x1b[0m")
         } else {

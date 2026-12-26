@@ -377,19 +377,11 @@ fn quantize_two_colors<const N: usize>(pixels: &[[u8; 3]; N]) -> (u8, [u8; 3], [
             }
         }
 
-        if cnt0 > 0 {
-            c0 = [
-                (sum0[0] / cnt0) as u8,
-                (sum0[1] / cnt0) as u8,
-                (sum0[2] / cnt0) as u8,
-            ];
+        if let Some(q0) = sum0[0].checked_div(cnt0) {
+            c0 = [q0 as u8, (sum0[1] / cnt0) as u8, (sum0[2] / cnt0) as u8];
         }
-        if cnt1 > 0 {
-            c1 = [
-                (sum1[0] / cnt1) as u8,
-                (sum1[1] / cnt1) as u8,
-                (sum1[2] / cnt1) as u8,
-            ];
+        if let Some(q1) = sum1[0].checked_div(cnt1) {
+            c1 = [q1 as u8, (sum1[1] / cnt1) as u8, (sum1[2] / cnt1) as u8];
         }
     }
 

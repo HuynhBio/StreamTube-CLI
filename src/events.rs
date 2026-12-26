@@ -16,7 +16,7 @@ use std::time::Duration;
 pub enum ToastActionKind {
     FetchYtDlp,
     FetchFfmpeg,
-    Download360p(VideoItem),
+    Download360p(Box<VideoItem>),
     Custom(String),
 }
 

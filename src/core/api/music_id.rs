@@ -235,7 +235,7 @@ fn capture_pcm_16k(ffmpeg: &str, url: &str, time_secs: f64, is_live: bool, captu
         bail!("{msg}");
     }
     let mut samples = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
+    for chunk in bytes.as_chunks::<2>().0 {
         samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
     }
     Ok(samples)

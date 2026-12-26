@@ -730,7 +730,7 @@ mod tests {
     fn average_color_samples_bgra_frame_to_rgb() {
         // Solid BGRA pixel (B=20, G=100, R=200, A=255)
         let mut frame = vec![0u8; 16 * 12 * 4];
-        for px in frame.chunks_exact_mut(4) {
+        for px in frame.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[20, 100, 200, 255]);
         }
         let rgb = average_color(&frame, 16, 12).unwrap();

@@ -48,11 +48,10 @@ fn normalize_gt_code(code: &'static str) -> &'static str {
 
 fn resolve_target(cfg: &str) -> (&'static str, &'static str) {
     let cfg = cfg.trim();
-    if !cfg.is_empty() && cfg != crate::core::locale::AUTO_TRANSLATE_LANG {
-        if let Some(&(code, name)) = crate::core::locale::LANGUAGES.iter().find(|&&(c, _)| c == cfg) {
+    if !cfg.is_empty() && cfg != crate::core::locale::AUTO_TRANSLATE_LANG
+        && let Some(&(code, name)) = crate::core::locale::LANGUAGES.iter().find(|&&(c, _)| c == cfg) {
             return (normalize_gt_code(code), name);
         }
-    }
     let lang = crate::core::i18n::language();
     (target_code(lang), target_name(lang))
 }
@@ -62,11 +61,10 @@ fn resolve_target(cfg: &str) -> (&'static str, &'static str) {
 pub fn configured_source() -> (&'static str, &'static str) {
     let cfg = crate::core::store::settings_snapshot().translate_source_lang.clone();
     let cfg = cfg.trim();
-    if !cfg.is_empty() && cfg != crate::core::locale::AUTO_TRANSLATE_LANG {
-        if let Some(&(code, name)) = crate::core::locale::LANGUAGES.iter().find(|&&(c, _)| c == cfg) {
+    if !cfg.is_empty() && cfg != crate::core::locale::AUTO_TRANSLATE_LANG
+        && let Some(&(code, name)) = crate::core::locale::LANGUAGES.iter().find(|&&(c, _)| c == cfg) {
             return (normalize_gt_code(code), name);
         }
-    }
     (crate::core::locale::AUTO_TRANSLATE_LANG, "Auto-detect")
 }
 
@@ -261,11 +259,10 @@ pub fn normalize_source_code(code: &str) -> String {
     if lower.starts_with("zh-hant") || lower == "zh-tw" || lower == "zh-hk" {
         return "zh-TW".to_string();
     }
-    if let Some((base, _)) = trimmed.split_once(['-', '_']) {
-        if !base.is_empty() && base.chars().all(|c| c.is_ascii_alphabetic()) {
+    if let Some((base, _)) = trimmed.split_once(['-', '_'])
+        && !base.is_empty() && base.chars().all(|c| c.is_ascii_alphabetic()) {
             return base.to_ascii_lowercase();
         }
-    }
     if trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
         lower
     } else {

@@ -40,6 +40,18 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
+impl Cli {
+    /// Rejects ambiguous invocations that supply both a positional `URL_OR_ID` and a subcommand.
+    pub fn validate(&self) -> Result<(), String> {
+        if let (Some(target), Some(_)) = (&self.target, &self.command) {
+            return Err(format!(
+                "cannot combine positional target '{target}' with a subcommand; pass the target to the subcommand instead (e.g. `stube watch {target}`)"
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Search YouTube videos, channels, and playlists

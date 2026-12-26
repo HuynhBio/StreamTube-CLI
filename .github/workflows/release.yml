@@ -48,10 +48,18 @@ jobs:
           $ver = "${{ github.ref_name }}".TrimStart('v')
           if (-not $ver -or $ver -eq "main" -or $ver -notmatch '^\d+\.\d+\.\d+') { $ver = "0.1.0" }
           if (Get-Command wix -ErrorAction SilentlyContinue) {
-            wix build packaging/windows/streamtube-cli.wxs `
-              -d ProductVersion=$ver `
-              -d BinDir=target/release `
-              -o "dist/streamtube-cli-$ver-windows-x86_64.msi"
+            $wixArgs = @(
+              "build", "packaging/windows/streamtube-cli.wxs",
+              "-d", "ProductVersion=$ver",
+              "-d", "BinDir=target/release",
+              "-d", "RepoRoot=.",
+              "-o", "dist/streamtube-cli-$ver-windows-x86_64.msi"
+            )
+            $mpvDll = Get-ChildItem -Path target/release -Filter "libmpv-2.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($mpvDll) {
+              $wixArgs += @("-d", "LibMpvPath=$($mpvDll.FullName)")
+            }
+            & wix @wixArgs
           } else {
             Write-Host "WiX v4 not preinstalled; skipping MSI step"
           }

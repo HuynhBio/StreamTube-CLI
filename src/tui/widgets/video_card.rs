@@ -39,6 +39,7 @@ pub fn grid_geometry(area: Rect, configured_columns: u32) -> (usize, u16, u16) {
 
 /// Renders a scrollable grid of [`VideoItem`] cards into `area`.
 /// Returns `(columns, visible_rows)` so the caller can drive keyboard navigation and scrolling.
+#[allow(clippy::too_many_arguments)]
 pub fn render_video_grid(
     frame: &mut Frame<'_>,
     area: Rect,

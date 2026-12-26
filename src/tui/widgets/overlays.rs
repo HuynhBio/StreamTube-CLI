@@ -242,6 +242,7 @@ pub fn render_toasts(
 
 // ───────────────────────── Language & Quick Translate Modal ─────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_language_modal(
     frame: &mut Frame<'_>,
     bounds: Rect,

@@ -22,7 +22,7 @@ use crate::core::api::services::{self, Segment};
 use crate::core::api::streams;
 use crate::core::api::translate;
 use crate::core::api::types::{
-    CaptionTrack, MusicTrack, StreamFormat, StreamInfo, UpcomingSlate, VideoItem, WatchInfo,
+    CaptionTrack, MusicTrack, StreamInfo, UpcomingSlate, VideoItem, WatchInfo,
 };
 use crate::core::i18n::{t, tf};
 use crate::core::media_session::{Snapshot as MediaSnapshot, State as MediaState};
@@ -229,7 +229,7 @@ enum PlayerAsyncResult {
     StreamResolved {
         serial: u64,
         video_id: String,
-        result: Result<StreamInfo, String>,
+        result: Result<Box<StreamInfo>, String>,
         resume_at: f64,
     },
     WatchInfoLoaded {
@@ -443,6 +443,7 @@ impl PlayerSession {
         let id_stream = vid_id.clone();
         std::thread::spawn(move || {
             let res = incognito::with_scope(incog, || streams::get_streams(&id_stream))
+                .map(Box::new)
                 .map_err(|e| e.to_string());
             let _ = tx_stream.send(PlayerAsyncResult::StreamResolved {
                 serial,
@@ -725,26 +726,26 @@ impl PlayerSession {
             mpv.set_render_size(target_w, target_h);
             self.last_inline_size = (cols, rows);
         }
-        if let Some(frame) = mpv.take_frame() {
-            if frame.picture_serial != self.last_inline_serial || self.inline_grid.is_none() {
-                self.last_inline_serial = frame.picture_serial;
-                if store::settings_snapshot().ambient_mode {
-                    self.ambient_rgb =
-                        playback_logic::average_color(&frame.data, frame.width, frame.height);
-                }
-                if self.aspect_mode == "auto" {
-                    let bars = aspect::detect_bars(&frame.data, frame.width, frame.height);
-                    self.auto_crop.feed(bars);
-                }
-                self.inline_grid = Some(CellGrid::from_bgra_frame(
-                    &frame.data,
-                    frame.width,
-                    frame.height,
-                    cols,
-                    rows,
-                    block_mode,
-                ));
+        if let Some(frame) = mpv.take_frame()
+            && (frame.picture_serial != self.last_inline_serial || self.inline_grid.is_none())
+        {
+            self.last_inline_serial = frame.picture_serial;
+            if store::settings_snapshot().ambient_mode {
+                self.ambient_rgb =
+                    playback_logic::average_color(&frame.data, frame.width, frame.height);
             }
+            if self.aspect_mode == "auto" {
+                let bars = aspect::detect_bars(&frame.data, frame.width, frame.height);
+                self.auto_crop.feed(bars);
+            }
+            self.inline_grid = Some(CellGrid::from_bgra_frame(
+                &frame.data,
+                frame.width,
+                frame.height,
+                cols,
+                rows,
+                block_mode,
+            ));
         }
     }
 
@@ -1527,6 +1528,14 @@ impl PlayerSession {
         });
     }
 
+    /// Captures a screenshot via `libmpv` (including subtitles) into the current directory or mpv's configured folder.
+    pub fn take_screenshot(&self) -> bool {
+        let Some(mpv) = &self.mpv else {
+            return false;
+        };
+        mpv.command(&["screenshot", "subtitles"]).is_ok()
+    }
+
     // ───────────────────────── Internal mpv Engine Construction ─────────────────────────
 
     fn start_mpv_local(&mut self, file_path: &str, resume_at: f64) {
@@ -1547,21 +1556,36 @@ impl PlayerSession {
     fn start_mpv_stream(&mut self, info: &StreamInfo, resume_at: f64) {
         let s = store::settings_snapshot();
         let audio_only = self.active_mode == RenderMode::AudioOnly;
-        let selected = pick_formats(info, self.quality, &s.codec_pref, audio_only);
-        let Some((video_url, audio_url, is_hls)) = selected else {
-            self.error = Some("No compatible media stream found".into());
-            self.loading = false;
-            return;
+        let selected = streams::playback_stream(
+            info,
+            self.quality,
+            &s.codec_pref,
+            None,
+            audio_only,
+            false,
+        );
+        let (proxied_main, proxied_audio) = match selected {
+            Some(streams::PlaybackStream::Hls(url)) => {
+                (proxy::local_hls(url, self.quality, None), None)
+            }
+            Some(streams::PlaybackStream::Muxed(fmt)) => (
+                proxy::local_url(&fmt.url, fmt.content_length, &fmt.mime),
+                None,
+            ),
+            Some(streams::PlaybackStream::Adaptive(Some(v), audio)) => (
+                proxy::local_url(&v.url, v.content_length, &v.mime),
+                audio.map(|a| proxy::local_url(&a.url, a.content_length, &a.mime)),
+            ),
+            Some(streams::PlaybackStream::Adaptive(None, Some(a))) => (
+                proxy::local_url(&a.url, a.content_length, &a.mime),
+                None,
+            ),
+            _ => {
+                self.error = Some("No compatible media stream found".into());
+                self.loading = false;
+                return;
+            }
         };
-
-        let proxied_main = if is_hls {
-            proxy::local_hls(&video_url, self.quality, None)
-        } else {
-            proxy::local_url(&video_url, None, "video/mp4")
-        };
-        let proxied_audio = audio_url
-            .as_deref()
-            .map(|u| proxy::local_url(u, None, "audio/mp4"));
 
         let Some(mpv) = self.ensure_mpv() else {
             return;
@@ -1693,7 +1717,7 @@ impl PlayerSession {
         mpv.set_f64("speed", self.speed);
         mpv.set_high_speed_pacing(self.speed > 1.05);
         mpv.set("loop-file", if self.loop_video { "inf" } else { "no" });
-        mpv.set_flag("sub-visibility", self.captions_enabled);
+        self.apply_caption_visibility();
         mpv.set("video-rotate", &self.rotation.to_string());
         self.apply_aspect_to_mpv();
         self.apply_audio_filter();
@@ -1742,7 +1766,7 @@ impl PlayerSession {
                                     v.channel_name = info.author.clone();
                                 }
                             }
-                            self.stream_info = Some(info.clone());
+                            self.stream_info = Some((*info).clone());
                             self.upcoming_slate = None;
                             if spawn_network {
                                 self.start_mpv_stream(&info, resume_at);
@@ -2302,90 +2326,6 @@ impl PlayerManager {
     }
 }
 
-/// Selects the best `(main_url, optional_audio_url, is_hls)` for `target_height`, `codec_pref`, and `audio_only`.
-fn pick_formats(
-    info: &StreamInfo,
-    target_height: u32,
-    codec_pref: &str,
-    audio_only: bool,
-) -> Option<(String, Option<String>, bool)> {
-    if audio_only {
-        let best_audio = info
-            .audio
-            .iter()
-            .filter(|f| !f.url.is_empty())
-            .max_by_key(|f| (f.audio_default as u8, f.bitrate));
-        if let Some(a) = best_audio {
-            return Some((a.url.clone(), None, false));
-        }
-    }
-
-    if (info.is_live || info.hls_only)
-        && let Some(hls) = info.hls_url.as_deref().filter(|u| !u.is_empty())
-    {
-        return Some((hls.to_string(), None, true));
-    }
-
-    let best_audio: Option<&StreamFormat> = info
-        .audio
-        .iter()
-        .filter(|f| !f.url.is_empty())
-        .max_by_key(|f| (f.audio_default as u8, f.bitrate));
-
-    let video_candidates: Vec<&StreamFormat> = info
-        .video
-        .iter()
-        .filter(|f| !f.url.is_empty())
-        .collect();
-
-    let codec_score = |f: &StreamFormat| -> u8 {
-        let c = f.codecs.to_ascii_lowercase();
-        match codec_pref {
-            "av1" => {
-                if c.contains("av01") { 3 } else if c.contains("vp9") { 2 } else { 1 }
-            }
-            "h264" => {
-                if c.contains("avc1") { 3 } else if c.contains("vp9") { 2 } else { 1 }
-            }
-            _ => {
-                if c.contains("vp9") { 3 } else if c.contains("av01") { 2 } else { 1 }
-            }
-        }
-    };
-
-    if let Some(au) = best_audio
-        && !video_candidates.is_empty()
-    {
-        let chosen = video_candidates
-            .iter()
-            .filter(|f| f.height <= target_height)
-            .max_by_key(|f| (f.height, f.fps, codec_score(f), f.bitrate))
-            .or_else(|| {
-                video_candidates
-                    .iter()
-                    .min_by_key(|f| (f.height, std::cmp::Reverse(f.bitrate)))
-            })
-            .copied();
-        if let Some(v) = chosen {
-            return Some((v.url.clone(), Some(au.url.clone()), false));
-        }
-    }
-
-    // Fallback to muxed format or HLS manifest.
-    if let Some(muxed) = info
-        .muxed
-        .iter()
-        .filter(|f| !f.url.is_empty())
-        .max_by_key(|f| (f.height, f.bitrate))
-    {
-        return Some((muxed.url.clone(), None, false));
-    }
-    info.hls_url
-        .as_deref()
-        .filter(|u| !u.is_empty())
-        .map(|u| (u.to_string(), None, true))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2418,7 +2358,7 @@ mod tests {
         store::update_settings(|s| s.sub_bilingual = false);
         let trans_only = sess.bilingual_subtitle_lines();
         assert_eq!(trans_only.len(), 1);
-        assert_eq!(trans_only[0].1, true);
+        assert!(trans_only[0].1);
 
         store::update_settings(|s| {
             s.sub_translate = false;
@@ -2426,7 +2366,7 @@ mod tests {
         });
         let orig_only = sess.bilingual_subtitle_lines();
         assert_eq!(orig_only.len(), 1);
-        assert_eq!(orig_only[0].1, false);
+        assert!(!orig_only[0].1);
     }
 
     #[test]

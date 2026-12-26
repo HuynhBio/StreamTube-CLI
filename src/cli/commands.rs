@@ -460,13 +460,15 @@ fn cmd_search(args: SearchArgs, out: OutputConfig) -> Result<()> {
             .iter()
             .find_map(|it| it.as_video().cloned())
             .ok_or_else(|| anyhow!("No playable video found for \"{query}\""))?;
-        let mut popts = PlayOptions::default();
-        popts.mode = if args.listen {
-            PlayMode::AudioOnly
-        } else {
-            PlayMode::Window
+        let popts = PlayOptions {
+            mode: if args.listen {
+                PlayMode::AudioOnly
+            } else {
+                PlayMode::Window
+            },
+            color: out.color,
+            ..PlayOptions::default()
         };
-        popts.color = out.color;
         return run_queue(vec![QueueEntry::Online(first)], popts);
     }
 
@@ -714,13 +716,15 @@ fn cmd_shorts(args: ShortsArgs, out: OutputConfig) -> Result<()> {
         return Ok(());
     }
     let queue: Vec<QueueEntry> = videos.into_iter().map(QueueEntry::Online).collect();
-    let mut popts = PlayOptions::default();
-    popts.mode = if args.audio_only {
-        PlayMode::AudioOnly
-    } else {
-        PlayMode::Window
+    let popts = PlayOptions {
+        mode: if args.audio_only {
+            PlayMode::AudioOnly
+        } else {
+            PlayMode::Window
+        },
+        color: out.color,
+        ..PlayOptions::default()
     };
-    popts.color = out.color;
     run_queue(queue, popts)
 }
 
@@ -1054,13 +1058,15 @@ fn cmd_playlist(args: PlaylistArgs, out: OutputConfig) -> Result<()> {
             videos.shuffle(&mut rand::rng());
         }
         let queue: Vec<QueueEntry> = videos.into_iter().map(QueueEntry::Online).collect();
-        let mut popts = PlayOptions::default();
-        popts.mode = if args.listen {
-            PlayMode::AudioOnly
-        } else {
-            PlayMode::Window
+        let popts = PlayOptions {
+            mode: if args.listen {
+                PlayMode::AudioOnly
+            } else {
+                PlayMode::Window
+            },
+            color: out.color,
+            ..PlayOptions::default()
         };
-        popts.color = out.color;
         return run_queue(queue, popts);
     }
 
@@ -1295,14 +1301,16 @@ fn cmd_offline(args: OfflineArgs, out: OutputConfig) -> Result<()> {
         OfflineAction::Play { id, audio_only } => {
             let (path, video) = offline::local_media_for(&id)
                 .ok_or_else(|| anyhow!("Video `{id}` is not saved in your offline library"))?;
-            let mut popts = PlayOptions::default();
-            popts.mode = if audio_only {
-                PlayMode::AudioOnly
-            } else {
-                PlayMode::Window
+            let popts = PlayOptions {
+                mode: if audio_only {
+                    PlayMode::AudioOnly
+                } else {
+                    PlayMode::Window
+                },
+                prefer_offline: true,
+                color: out.color,
+                ..PlayOptions::default()
             };
-            popts.prefer_offline = true;
-            popts.color = out.color;
             run_queue(vec![QueueEntry::LocalFile { path, video }], popts)
         }
         OfflineAction::Status => {
@@ -1579,9 +1587,11 @@ fn cmd_cast(args: CastArgs, out: OutputConfig) -> Result<()> {
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(AppEvent::Navigate(Route::Watch { id, start, .. })) => {
                 println!("Received cast video: {id}");
-                let mut popts = PlayOptions::default();
-                popts.start = start;
-                popts.color = out.color;
+                let popts = PlayOptions {
+                    start,
+                    color: out.color,
+                    ..PlayOptions::default()
+                };
                 let _ = run_queue(
                     vec![QueueEntry::Online(VideoItem {
                         id,
@@ -1810,7 +1820,7 @@ fn cmd_export(args: ExportArgs, out: OutputConfig) -> Result<()> {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let kind = args.kind.unwrap_or_else(|| {
+    let kind = args.kind.unwrap_or({
         if matches!(ext.as_str(), "csv" | "opml" | "xml") {
             ExportKind::Subscriptions
         } else {

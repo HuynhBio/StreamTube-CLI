@@ -558,10 +558,12 @@ mod tests {
         );
         assert_eq!(resolve_download_video_id("not-valid"), None);
 
-        let mut st = DownloadsState::default();
-        st.format_idx = 0; // 1080
-        st.audio_kbps_idx = 1; // 160 kbps
-        st.audio_langs_input = "vi, en".into();
+        let st = DownloadsState {
+            format_idx: 0, // 1080
+            audio_kbps_idx: 1, // 160 kbps
+            audio_langs_input: "vi, en".into(),
+            ..DownloadsState::default()
+        };
         assert_eq!(st.parsed_audio_langs(), vec!["vi", "en"]);
         assert_eq!(st.build_format_spec(), "1080@160+lang=vi,en");
     }

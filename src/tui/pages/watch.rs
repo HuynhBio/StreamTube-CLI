@@ -904,27 +904,27 @@ fn render_controls_strip(
             WatchAction::StepSpeed,
         ),
         (
-            format!(" CC "),
+            " CC ".to_string(),
             theme.chip_style(sess.captions_enabled),
             WatchAction::CycleCaptionTrack,
         ),
         (
-            format!(" 🌐Sub "),
+            " 🌐Sub ".to_string(),
             theme.chip_style(store::settings_snapshot().sub_translate),
             WatchAction::ToggleSubTranslate,
         ),
         (
-            format!(" ↻ "),
+            " ↻ ".to_string(),
             theme.chip_style(sess.loop_video),
             WatchAction::ToggleLoop,
         ),
         (
-            format!(" 🎵 "),
+            " 🎵 ".to_string(),
             theme.chip_style(sess.shazam_busy || sess.shazam_result.is_some()),
             WatchAction::SetSideTab(WatchSideTab::Music),
         ),
         (
-            format!(" 📡Cast "),
+            " 📡Cast ".to_string(),
             theme.chip_style(crate::core::lan_cast::url().is_some()),
             WatchAction::OpenLanCast,
         ),
@@ -991,12 +991,12 @@ fn render_controls_strip(
             WatchAction::CycleEq,
         ),
         (
-            format!(" Norm "),
+            " Norm ".to_string(),
             theme.chip_style(sess.normalize_volume),
             WatchAction::ToggleNormalize,
         ),
         (
-            format!(" Stats "),
+            " Stats ".to_string(),
             theme.chip_style(sess.show_stats),
             WatchAction::ToggleStats,
         ),
