@@ -730,14 +730,6 @@ impl PlayerSession {
             && (frame.picture_serial != self.last_inline_serial || self.inline_grid.is_none())
         {
             self.last_inline_serial = frame.picture_serial;
-            if store::settings_snapshot().ambient_mode {
-                self.ambient_rgb =
-                    playback_logic::average_color(&frame.data, frame.width, frame.height);
-            }
-            if self.aspect_mode == "auto" {
-                let bars = aspect::detect_bars(&frame.data, frame.width, frame.height);
-                self.auto_crop.feed(bars);
-            }
             self.inline_grid = Some(CellGrid::from_bgra_frame(
                 &frame.data,
                 frame.width,

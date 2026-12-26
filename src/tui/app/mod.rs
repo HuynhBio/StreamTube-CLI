@@ -36,22 +36,22 @@ use super::pages::subscriptions::{
     self, ChannelFilterTab, SubsAction, render_manage_channels, render_subscriptions_feed,
 };
 use super::pages::watch::{
-    WatchAction, WatchSideTab, render_mini_player, render_watch_page,
+    WatchAction, WatchSideTab, render_now_playing_bar, render_watch_page,
 };
 use super::player::{PlayerManager, RenderMode};
 use super::theme::{ACCENT_PALETTE, Theme, ThemeMode, fit_text, next_accent};
 use super::widgets::chrome::{
-    SearchSuggestion, SidebarMode, SidebarView, TabDisplay, TopBarView, primary_sidebar_items,
+    SearchSuggestion, SidebarMode, SidebarView, TopBarView, primary_sidebar_items,
     render_drawer_overlay, render_search_suggestions, render_sidebar, render_status_bar,
-    render_tab_bar, render_top_bar,
+    render_top_bar,
 };
 use super::widgets::file_browser::{
     FileBrowserAction, FileBrowserPurpose, FileBrowserState, FilePickerMode, render_file_browser,
 };
 use super::widgets::overlays::{
-    ContextMenuItem, ContextMenuState, MenuCommand, ToastEntry, render_context_menu,
-    render_help_modal, render_lan_cast_modal, render_language_modal, render_theme_modal,
-    render_toasts,
+    ContextMenuItem, ContextMenuState, MenuCommand, PaletteCommand, ToastEntry,
+    command_palette_matches, render_command_palette, render_context_menu, render_help_modal,
+    render_lan_cast_modal, render_language_modal, render_theme_modal, render_toasts,
 };
 use super::widgets::video_card::render_video_grid;
 use super::widgets::{HitAction, HitMap};
@@ -122,6 +122,10 @@ pub enum ModalState {
         error: Option<String>,
     },
     FileBrowser(FileBrowserState),
+    CommandPalette {
+        query: String,
+        selected: usize,
+    },
 }
 
 /// A single browser-style tab with its own route, page state, history stacks, and incognito flag.
@@ -491,7 +495,7 @@ impl TuiApp {
             next_tab_id,
             bg_tab_run: 0,
             focus: FocusArea::Content,
-            sidebar_expanded: true,
+            sidebar_expanded: false,
             drawer_open: false,
             sidebar_selected: 0,
             search_query: String::new(),

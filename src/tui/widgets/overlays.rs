@@ -21,6 +21,244 @@ use std::collections::HashMap;
 use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
+/// Returns `true` for shortcuts that apply to the terminal TUI (filtering out
+/// Desktop/browser-only shortcuts like multi-tab, window zoom, screenshot, rotate).
+pub fn is_terminal_shortcut(action: shortcuts::Action) -> bool {
+    use shortcuts::Action;
+    !matches!(
+        action,
+        Action::NewWindow
+            | Action::ZoomIn
+            | Action::ZoomOut
+            | Action::ResetZoom
+            | Action::FillWindow
+            | Action::RotateVideo
+            | Action::Screenshot
+            | Action::NewTab
+            | Action::NewIncognitoTab
+            | Action::CloseTab
+            | Action::NextTab
+            | Action::PrevTab
+    )
+}
+
+/// Interactive command available in the `:` / `Ctrl+P` Command Palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteCommand {
+    Home,
+    Subscriptions,
+    Channels,
+    Library,
+    History,
+    Downloads,
+    Offline,
+    Settings,
+    PlayPause,
+    AudioOnly,
+    CycleRenderMode,
+    CycleQuality,
+    ToggleCaptions,
+    ToggleSubTranslate,
+    ToggleLoop,
+    Shazam,
+    LanCast,
+    Theme,
+    Language,
+    ToggleIncognito,
+    ToggleVim,
+    ToggleSidebar,
+    Help,
+    Quit,
+}
+
+impl PaletteCommand {
+    pub const ALL: &'static [Self] = &[
+        Self::Home,
+        Self::Subscriptions,
+        Self::Channels,
+        Self::Library,
+        Self::History,
+        Self::Downloads,
+        Self::Offline,
+        Self::Settings,
+        Self::PlayPause,
+        Self::AudioOnly,
+        Self::CycleRenderMode,
+        Self::CycleQuality,
+        Self::ToggleCaptions,
+        Self::ToggleSubTranslate,
+        Self::ToggleLoop,
+        Self::Shazam,
+        Self::LanCast,
+        Self::Theme,
+        Self::Language,
+        Self::ToggleIncognito,
+        Self::ToggleVim,
+        Self::ToggleSidebar,
+        Self::Help,
+        Self::Quit,
+    ];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Subscriptions => "subs",
+            Self::Channels => "channels",
+            Self::Library => "library",
+            Self::History => "history",
+            Self::Downloads => "downloads",
+            Self::Offline => "offline",
+            Self::Settings => "settings",
+            Self::PlayPause => "play",
+            Self::AudioOnly => "audio",
+            Self::CycleRenderMode => "mode",
+            Self::CycleQuality => "quality",
+            Self::ToggleCaptions => "cc",
+            Self::ToggleSubTranslate => "sub-translate",
+            Self::ToggleLoop => "loop",
+            Self::Shazam => "shazam",
+            Self::LanCast => "cast",
+            Self::Theme => "theme",
+            Self::Language => "lang",
+            Self::ToggleIncognito => "incognito",
+            Self::ToggleVim => "vim",
+            Self::ToggleSidebar => "sidebar",
+            Self::Help => "help",
+            Self::Quit => "quit",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Home => "Go to Home feed (1)",
+            Self::Subscriptions => "Go to Subscriptions feed (2)",
+            Self::Channels => "Manage subscribed channels",
+            Self::Library => "Go to Library / Playlists (3)",
+            Self::History => "Go to Watch & Search History",
+            Self::Downloads => "Go to Downloads queue (4)",
+            Self::Offline => "Go to Offline library",
+            Self::Settings => "Open Settings (5)",
+            Self::PlayPause => "Toggle Play / Pause (Space)",
+            Self::AudioOnly => "Toggle Audio-Only / Music mode",
+            Self::CycleRenderMode => "Cycle video mode (Embedded / PiP / Inline / Audio)",
+            Self::CycleQuality => "Cycle playback quality (360p..2160p)",
+            Self::ToggleCaptions => "Toggle subtitles / captions (c)",
+            Self::ToggleSubTranslate => "Toggle bilingual subtitle translation",
+            Self::ToggleLoop => "Toggle video loop",
+            Self::Shazam => "Identify song via Shazam v2",
+            Self::LanCast => "Open LAN Cast QR receiver",
+            Self::Theme => "Open Theme & Accent picker (F2)",
+            Self::Language => "Open Language picker (F4)",
+            Self::ToggleIncognito => "Toggle Incognito mode",
+            Self::ToggleVim => "Toggle Vim navigation (j/k/h/l)",
+            Self::ToggleSidebar => "Toggle left sidebar (Ctrl+B)",
+            Self::Help => "Show keyboard shortcuts (?)",
+            Self::Quit => "Quit StreamTube-CLI (q)",
+        }
+    }
+}
+
+/// Filters [`PaletteCommand::ALL`] by case-insensitive substring against slug & description.
+pub fn command_palette_matches(query: &str) -> Vec<PaletteCommand> {
+    let q = query.trim().trim_start_matches(':').to_ascii_lowercase();
+    if q.is_empty() {
+        return PaletteCommand::ALL.to_vec();
+    }
+    PaletteCommand::ALL
+        .iter()
+        .copied()
+        .filter(|cmd| {
+            cmd.slug().contains(&q) || cmd.description().to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// Renders the keyboard-first Command Palette (`:` / `Ctrl+P`) modal.
+pub fn render_command_palette(
+    frame: &mut Frame<'_>,
+    bounds: Rect,
+    query: &str,
+    selected: usize,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    render_scrim(frame, bounds, Style::default().bg(theme.scrim));
+    hits.push(bounds, HitAction::CloseModal);
+
+    let modal = centered_rect(64, 18, bounds);
+    frame.render_widget(Clear, modal);
+    let block = Block::default()
+        .title(" : Command Palette [Enter run • Esc close] ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.accent))
+        .style(theme.surface_style());
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.height < 3 || inner.width < 12 {
+        return;
+    }
+
+    // Prompt row
+    let prompt_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+    let prompt_line = Line::from(vec![
+        Span::styled(
+            " : ",
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.surface2)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            fit_text(&format!("{query}▏"), inner.width.saturating_sub(4) as usize),
+            Style::default()
+                .fg(theme.text)
+                .bg(theme.surface2)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(prompt_line).style(Style::default().bg(theme.surface2)),
+        prompt_rect,
+    );
+
+    let matches = command_palette_matches(query);
+    let list_h = inner.height.saturating_sub(2) as usize;
+    let sel = selected.min(matches.len().saturating_sub(1));
+    let scroll = if sel >= list_h { sel + 1 - list_h } else { 0 };
+
+    if matches.is_empty() {
+        frame.render_widget(
+            Paragraph::new(" No matching command").style(theme.muted()),
+            Rect::new(inner.x, inner.y + 2, inner.width, 1),
+        );
+        return;
+    }
+
+    for (slot, cmd) in matches.iter().skip(scroll).take(list_h).enumerate() {
+        let abs = scroll + slot;
+        let y = inner.y + 2 + slot as u16;
+        let is_sel = abs == sel;
+        let bg = if is_sel { theme.hover } else { theme.surface };
+        let row_rect = Rect::new(inner.x, y, inner.width, 1);
+        let slug = format!(" :{:<14}", cmd.slug());
+        let desc_w = (inner.width as usize).saturating_sub(17);
+        let line = Line::from(vec![
+            Span::styled(
+                slug,
+                Style::default()
+                    .fg(theme.link)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                fit_text(cmd.description(), desc_w),
+                Style::default().fg(theme.text).bg(bg),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line).style(Style::default().bg(bg)), row_rect);
+    }
+}
+
 // ───────────────────────── Context Menu ─────────────────────────
 
 /// Payload executed when a context menu item is chosen.
@@ -585,7 +823,7 @@ pub fn render_help_modal(
             Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
         )));
         for &action in shortcuts::ALL {
-            if action.category() != cat {
+            if action.category() != cat || !is_terminal_shortcut(action) {
                 continue;
             }
             let bind = shortcuts::display_for(overrides, action);

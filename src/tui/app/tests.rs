@@ -147,18 +147,28 @@ use super::*;
     }
 
     #[test]
-    fn mouse_hover_tooltip_and_theme_language_switching_work() {
+    fn command_palette_direct_page_keys_and_theme_language_switching_work() {
         let (mut app, _rx) = TuiApp::new_headless(ImageProtocol::Sextant);
         let mut terminal = Terminal::new(TestBackend::new(95, 28)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
 
-        app.handle_mouse(MouseEvent {
-            kind: MouseEventKind::Moved,
-            column: 2,
-            row: 2,
-            modifiers: KeyModifiers::NONE,
-        });
-        assert!(app.tooltip.is_some());
+        // Sidebar is hidden by default for 100% terminal content width.
+        assert!(!app.sidebar_expanded);
+
+        // Press `:` to open Command Palette, type "subs", press Enter to navigate.
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Some(ModalState::CommandPalette { .. })));
+        for ch in "subs".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        terminal.draw(|f| app.draw(f)).unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.modal.is_none());
+        assert_eq!(app.active_tab().route, Route::Subscriptions);
+
+        // Direct number key `5` jumps straight to Settings.
+        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        assert_eq!(app.active_tab().route, Route::Settings);
 
         let orig = store::settings_snapshot();
         let start_mode = app.theme.mode;

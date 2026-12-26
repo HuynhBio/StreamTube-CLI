@@ -49,22 +49,77 @@ impl TuiApp {
             return;
         }
 
+        // Command Palette (`:` or `Ctrl+P`) — keyboard-first terminal command launcher.
+        if (ev.code == KeyCode::Char(':') && !ev.modifiers.contains(KeyModifiers::CONTROL))
+            || (ev.code == KeyCode::Char('p') && ev.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            self.modal = Some(ModalState::CommandPalette {
+                query: String::new(),
+                selected: 0,
+            });
+            return;
+        }
+
         // Page-specific quick keys when browsing page content.
         if self.focus == FocusArea::Content && !ev.modifiers.contains(KeyModifiers::CONTROL)
             && self.try_page_hotkey(ev) {
                 return;
             }
 
-        // Number keys `1`..`4` trigger actions on the newest actionable toast.
+        // Number keys `1`..`4` trigger actions on the newest actionable toast first;
+        // otherwise `1`..`5` jump directly to primary terminal pages.
         if ev.modifiers.is_empty()
-            && let KeyCode::Char(c @ '1'..='4') = ev.code
-            && let Some((tid, idx)) = self.toasts.last().and_then(|t| {
+            && let KeyCode::Char(c @ '1'..='5') = ev.code
+        {
+            if let Some((tid, idx)) = self.toasts.last().and_then(|t| {
                 let i = (c as usize) - ('1' as usize);
                 (i < t.actions.len()).then_some((t.id, i))
-            })
+            }) {
+                self.trigger_toast_action(tid, idx);
+                return;
+            }
+            if !matches!(self.active_tab().page, PageState::Watch(_)) {
+                let target = match c {
+                    '1' => Route::Home,
+                    '2' => Route::Subscriptions,
+                    '3' => Route::Library,
+                    '4' => Route::Downloads,
+                    '5' => Route::Settings,
+                    _ => Route::Home,
+                };
+                self.navigate(target);
+                return;
+            }
+        }
+
+        // Browse quick keys on any selected video: `a` (Audio-only), `d` (Download).
+        if self.focus == FocusArea::Content
+            && ev.modifiers.is_empty()
+            && !matches!(
+                self.active_tab().page,
+                PageState::Watch(_) | PageState::Downloads(_) | PageState::Offline(_) | PageState::Settings(_)
+            )
         {
-            self.trigger_toast_action(tid, idx);
-            return;
+            match ev.code {
+                KeyCode::Char('a') => {
+                    let sel = self.active_tab().current_selected_index();
+                    if let Some(v) = self.active_tab().video_at(sel) {
+                        self.open_video(v, false, false);
+                        if let Some(s) = self.players.active_session_mut() {
+                            s.set_render_mode(RenderMode::AudioOnly, self.spawn_network);
+                        }
+                        return;
+                    }
+                }
+                KeyCode::Char('d') => {
+                    let sel = self.active_tab().current_selected_index();
+                    if let Some(v) = self.active_tab().video_at(sel) {
+                        downloads::start(v, None);
+                        return;
+                    }
+                }
+                _ => {}
+            }
         }
 
         let settings = store::settings_snapshot();
@@ -758,11 +813,6 @@ impl TuiApp {
             Action::Refresh => self.load_current_tab(true),
             Action::NavBack => self.nav_back(),
             Action::NavForward => self.nav_forward(),
-            Action::NewTab => self.open_tab(Route::Home, true, false),
-            Action::NewIncognitoTab => self.open_tab(Route::Home, true, true),
-            Action::CloseTab => self.close_tab(self.active_tab),
-            Action::NextTab => self.next_tab(),
-            Action::PrevTab => self.prev_tab(),
             Action::OpenSettings => self.navigate(Route::Settings),
             Action::PlayPause => self.handle_watch_action(WatchAction::TogglePause),
             Action::SeekBackShort => {
@@ -802,18 +852,6 @@ impl TuiApp {
             }
             Action::Captions => self.handle_watch_action(WatchAction::ToggleCaptions),
             Action::SubTranslate => self.handle_watch_action(WatchAction::ToggleSubTranslate),
-            Action::Screenshot => {
-                let ok = self
-                    .players
-                    .active_session()
-                    .is_some_and(|s| s.take_screenshot());
-                let msg = if ok {
-                    "📸 Screenshot saved".to_string()
-                } else {
-                    "No active video player for screenshot".to_string()
-                };
-                self.push_toast(msg, Vec::new(), Duration::from_secs(2));
-            }
             Action::SpeedDown => {
                 if let Some(s) = self.players.active_session_mut() {
                     s.step_speed(false);
@@ -890,18 +928,84 @@ impl TuiApp {
                 }
             }
             Action::AspectRatio => self.handle_watch_action(WatchAction::CycleAspect),
-            Action::RotateVideo => self.handle_watch_action(WatchAction::RotateVideo),
             Action::Stats => self.handle_watch_action(WatchAction::ToggleStats),
-            Action::Fullscreen | Action::Theater | Action::FillWindow => {
-                self.toggle_sidebar();
+            Action::Fullscreen | Action::Theater => self.toggle_sidebar(),
+            Action::NewTab
+            | Action::NewIncognitoTab
+            | Action::CloseTab
+            | Action::NextTab
+            | Action::PrevTab
+            | Action::RotateVideo
+            | Action::Screenshot
+            | Action::FillWindow
+            | Action::NewWindow
+            | Action::ZoomIn
+            | Action::ZoomOut
+            | Action::ResetZoom => {}
+        }
+    }
+
+    pub(super) fn execute_palette_command(&mut self, cmd: PaletteCommand) {
+        let spawn_net = self.spawn_network;
+        match cmd {
+            PaletteCommand::Home => self.navigate(Route::Home),
+            PaletteCommand::Subscriptions => self.navigate(Route::Subscriptions),
+            PaletteCommand::Channels => self.navigate(Route::Channels),
+            PaletteCommand::Library => self.navigate(Route::Library),
+            PaletteCommand::History => self.navigate(Route::History),
+            PaletteCommand::Downloads => self.navigate(Route::Downloads),
+            PaletteCommand::Offline => self.navigate(Route::Offline),
+            PaletteCommand::Settings => self.navigate(Route::Settings),
+            PaletteCommand::PlayPause => self.handle_watch_action(WatchAction::TogglePause),
+            PaletteCommand::AudioOnly => self.handle_shortcut(Action::AudioOnly),
+            PaletteCommand::CycleRenderMode => {
+                self.handle_watch_action(WatchAction::CycleRenderMode)
             }
-            Action::NewWindow | Action::ZoomIn | Action::ZoomOut | Action::ResetZoom => {
+            PaletteCommand::CycleQuality => {
+                if let Some(s) = self.players.active_session_mut()
+                    && let Some(q) = s.step_quality(true, spawn_net)
+                {
+                    self.push_toast(format!("Quality: {q}p"), Vec::new(), Duration::from_secs(2));
+                }
+            }
+            PaletteCommand::ToggleCaptions => self.handle_watch_action(WatchAction::ToggleCaptions),
+            PaletteCommand::ToggleSubTranslate => {
+                self.handle_watch_action(WatchAction::ToggleSubTranslate)
+            }
+            PaletteCommand::ToggleLoop => self.handle_watch_action(WatchAction::ToggleLoop),
+            PaletteCommand::Shazam => self.handle_watch_action(WatchAction::IdentifyMusicShazam),
+            PaletteCommand::LanCast => self.open_lan_cast_modal(),
+            PaletteCommand::Theme => self.modal = Some(ModalState::Theme),
+            PaletteCommand::Language => {
+                let cur = crate::core::i18n::language();
+                let selected = AppLanguage::OPTIONS
+                    .iter()
+                    .position(|(l, _)| *l == cur)
+                    .unwrap_or(0);
+                self.modal = Some(ModalState::Language {
+                    selected,
+                    quick_input: String::new(),
+                    quick_result: None,
+                    translating: false,
+                });
+            }
+            PaletteCommand::ToggleIncognito => {
+                let next = !incognito::global_active();
+                incognito::set(next);
                 self.push_toast(
-                    "Use your terminal emulator's window / font zoom controls".to_string(),
+                    if next {
+                        "🕵 Incognito ON".into()
+                    } else {
+                        "Incognito OFF".into()
+                    },
                     Vec::new(),
                     Duration::from_secs(2),
                 );
             }
+            PaletteCommand::ToggleVim => self.toggle_vim_mode(),
+            PaletteCommand::ToggleSidebar => self.toggle_sidebar(),
+            PaletteCommand::Help => self.modal = Some(ModalState::Help { scroll: 0 }),
+            PaletteCommand::Quit => self.should_quit = true,
         }
     }
 
@@ -1164,6 +1268,54 @@ impl TuiApp {
                 }
                 self.modal = Some(ModalState::FileBrowser(fb));
             }
+            ModalState::CommandPalette {
+                mut query,
+                mut selected,
+            } => {
+                let matches = command_palette_matches(&query);
+                match ev.code {
+                    KeyCode::Down | KeyCode::Tab
+                    | KeyCode::Char('n')
+                        if ev.code != KeyCode::Char('n')
+                            || ev.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        if !matches.is_empty() {
+                            selected = (selected + 1) % matches.len();
+                        }
+                    }
+                    KeyCode::Up | KeyCode::BackTab
+                    | KeyCode::Char('p')
+                        if ev.code != KeyCode::Char('p')
+                            || ev.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        if !matches.is_empty() {
+                            selected = if selected == 0 {
+                                matches.len() - 1
+                            } else {
+                                selected - 1
+                            };
+                        }
+                    }
+                    KeyCode::Enter => {
+                        let chosen = matches.get(selected.min(matches.len().saturating_sub(1))).copied();
+                        self.modal = None;
+                        if let Some(cmd) = chosen {
+                            self.execute_palette_command(cmd);
+                        }
+                        return;
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        selected = 0;
+                    }
+                    KeyCode::Char(c) if !ev.modifiers.contains(KeyModifiers::CONTROL) => {
+                        query.push(c);
+                        selected = 0;
+                    }
+                    _ => {}
+                }
+                self.modal = Some(ModalState::CommandPalette { query, selected });
+            }
         }
     }
 
@@ -1214,25 +1366,6 @@ impl TuiApp {
                 let hit = self.hits.hit_test(ev.column, ev.row).cloned();
                 self.handle_mouse_click(button, ev.modifiers, ev.column, ev.row, hit);
             }
-            MouseEventKind::Moved => {
-                let next_tip = match self.hits.hit_test(ev.column, ev.row) {
-                    Some(HitAction::SidebarRoute(route))
-                        if SidebarMode::for_width(self.last_viewport.width, self.sidebar_expanded)
-                            == SidebarMode::CollapsedRail =>
-                    {
-                        Some(route.title())
-                    }
-                    Some(HitAction::ToggleSidebar) => Some(t("Toggle sidebar").to_string()),
-                    Some(HitAction::OpenTranslateMenu) => {
-                        Some(format!("{} / {}", t("Language"), t("Translate")))
-                    }
-                    Some(HitAction::OpenThemeMenu) => {
-                        Some(format!("{} / {}", t("Theme"), t("Accent color")))
-                    }
-                    _ => None,
-                };
-                self.tooltip = next_tip;
-            }
             _ => {}
         }
     }
@@ -1246,10 +1379,10 @@ impl TuiApp {
         hit: Option<HitAction>,
     ) {
         if button == MouseButton::Right {
-            match hit {
-                Some(HitAction::OpenCard(idx)) => self.open_video_context_menu(idx, col, row),
-                Some(HitAction::SelectTab(idx)) => self.open_tab_context_menu(idx, col, row),
-                _ => self.context_menu = None,
+            if let Some(HitAction::OpenCard(idx)) = hit {
+                self.open_video_context_menu(idx, col, row);
+            } else {
+                self.context_menu = None;
             }
             return;
         }

@@ -1,6 +1,6 @@
-//! Responsive video card grid widget with asynchronous terminal thumbnails
-//! (Kitty / Sixel / iTerm2 / Alacritty Sextant `2×3` / Quadrant / Half-block),
-//! AI & LIVE & Offline badges, watched progress bars, and mouse hitboxes.
+//! Terminal-native Master–Detail video list with a single high-detail preview pane
+//! (Kitty / Sixel / iTerm2 / Sextant `2×3` thumbnail for the selected item only),
+//! AI & LIVE & Offline badges, watched progress bars, and keyboard-first readability.
 use super::{HitAction, HitMap};
 use crate::core::ai_detect::{self, AiStatus};
 use crate::core::api::types::VideoItem;
@@ -9,36 +9,32 @@ use crate::core::store;
 use crate::tui::image_pool::ImagePool;
 use crate::tui::theme::{Theme, fit_text};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-/// Computes responsive grid geometry `(columns, card_width, card_height)` for `area`.
-pub fn grid_geometry(area: Rect, configured_columns: u32) -> (usize, u16, u16) {
-    let cols = if configured_columns > 0 {
-        (configured_columns as usize).clamp(1, 6)
-    } else if area.width >= 145 {
-        4
-    } else if area.width >= 102 {
-        3
-    } else if area.width >= 64 {
-        2
+/// Height of one compact item in the Master list (Title line + Channel/Meta line).
+const ITEM_ROWS: u16 = 2;
+
+/// Computes list geometry `(columns, item_width, item_height)` for `area`.
+/// Always uses 1-column Master–Detail list layout for maximum terminal readability.
+pub fn grid_geometry(area: Rect, _configured_columns: u32) -> (usize, u16, u16) {
+    let list_w = if area.width >= 84 {
+        (area.width * 62) / 100
     } else {
-        1
+        area.width
     };
-    let gap = 1u16;
-    let total_gaps = gap.saturating_mul(cols.saturating_sub(1) as u16);
-    let card_w = area.width.saturating_sub(total_gaps) / (cols as u16).max(1);
-    let thumb_h = ((card_w.saturating_sub(2)) * 9 / 32).clamp(5, 11);
-    // Border (2) + Thumbnail (thumb_h) + Title (2) + Channel & Meta (2) = thumb_h + 6
-    let card_h = thumb_h + 6;
-    (cols, card_w.max(16), card_h)
+    (1, list_w.max(20), ITEM_ROWS)
 }
 
-/// Renders a scrollable grid of [`VideoItem`] cards into `area`.
-/// Returns `(columns, visible_rows)` so the caller can drive keyboard navigation and scrolling.
+/// Renders a terminal-native Master–Detail list of [`VideoItem`]s into `area`:
+/// - Left pane (62% on wide terminals, 100% on narrow): compact 2-line scrollable list.
+/// - Right pane (38% on `>= 84` cols): single high-detail thumbnail + metadata preview
+///   for the currently selected video.
+///
+/// Returns `(columns = 1, visible_rows)` for keyboard navigation and scrolling.
 #[allow(clippy::too_many_arguments)]
 pub fn render_video_grid(
     frame: &mut Frame<'_>,
@@ -52,49 +48,68 @@ pub fn render_video_grid(
     theme: &Theme,
     hits: &mut HitMap,
 ) -> (usize, usize) {
-    if area.width < 18 || area.height < 8 {
+    if area.width < 18 || area.height < 2 {
         return (1, 1);
     }
     let settings = store::settings_snapshot();
-    let (cols, card_w, card_h) = grid_geometry(area, settings.grid_columns);
-    let visible_rows = ((area.height + 1) / (card_h + 1)).max(1) as usize;
+    let show_preview = area.width >= 84 && area.height >= 8;
 
-    let start_idx = scroll_row.saturating_mul(cols);
-    let max_items = visible_rows.saturating_mul(cols);
+    let (list_area, preview_area) = if show_preview {
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
+            .split(area);
+        (panes[0], Some(panes[1]))
+    } else {
+        (area, None)
+    };
 
-    for (slot, video) in videos.iter().skip(start_idx).take(max_items).enumerate() {
+    let visible_rows = (list_area.height / ITEM_ROWS).max(1) as usize;
+    let start_idx = scroll_row;
+
+    for (slot, video) in videos.iter().skip(start_idx).take(visible_rows).enumerate() {
         let abs_idx = start_idx + slot;
-        let row = slot / cols;
-        let col = slot % cols;
-        let x = area.x + (col as u16) * (card_w + 1);
-        let y = area.y + (row as u16) * (card_h + 1);
-        if y + card_h > area.y + area.height + 1 {
+        let y = list_area.y + (slot as u16) * ITEM_ROWS;
+        if y + ITEM_ROWS > list_area.y + list_area.height {
             break;
         }
-        let clipped_h = card_h.min(area.y + area.height - y);
-        let card_rect = Rect::new(x, y, card_w.min(area.x + area.width - x), clipped_h);
+        let row_rect = Rect::new(list_area.x, y, list_area.width, ITEM_ROWS);
         let is_selected = abs_idx == selected;
 
-        render_single_card(
+        render_list_row(
             frame,
-            card_rect,
+            row_rect,
             video,
             is_selected && focused,
             is_selected,
             incognito,
             settings.mark_ai_videos,
             settings.hide_view_counts,
+            theme,
+        );
+        hits.push(row_rect, HitAction::OpenCard(abs_idx));
+    }
+
+    if let Some(p_area) = preview_area
+        && let Some(video) = videos.get(selected).or_else(|| videos.first())
+    {
+        render_preview_pane(
+            frame,
+            p_area,
+            video,
+            incognito,
+            settings.mark_ai_videos,
+            settings.hide_view_counts,
             images,
             theme,
         );
-        hits.push(card_rect, HitAction::OpenCard(abs_idx));
     }
 
-    (cols, visible_rows)
+    (1, visible_rows)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_single_card(
+fn render_list_row(
     frame: &mut Frame<'_>,
     rect: Rect,
     video: &VideoItem,
@@ -103,37 +118,170 @@ fn render_single_card(
     incognito: bool,
     mark_ai: bool,
     hide_views: bool,
+    theme: &Theme,
+) {
+    let row_bg = if highlighted {
+        theme.surface2
+    } else if selected {
+        theme.surface
+    } else {
+        theme.bg
+    };
+    let bg_style = Style::default().bg(row_bg);
+    frame.render_widget(Block::default().style(bg_style), rect);
+
+    let accent_col = if incognito { theme.incognito } else { theme.accent };
+    let marker = if highlighted {
+        Span::styled(
+            "▸ ",
+            Style::default()
+                .fg(accent_col)
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if selected {
+        Span::styled("› ", Style::default().fg(theme.text2).bg(row_bg))
+    } else {
+        Span::styled("  ", bg_style)
+    };
+
+    // Right-hand duration / live badge
+    let dur_str = if video.is_live {
+        " ● LIVE ".to_string()
+    } else if let Some(d) = video.duration_text.as_deref().filter(|s| !s.is_empty()) {
+        format!(" {d} ")
+    } else {
+        String::new()
+    };
+    let dur_w = UnicodeWidthStr::width(dur_str.as_str());
+
+    // Inline badges
+    let mut badges: Vec<(&str, ratatui::style::Color)> = Vec::new();
+    if offline::info_for(&video.id).is_some() {
+        badges.push(("[OFF]", theme.offline_badge));
+    }
+    if mark_ai
+        && let Some(det) = ai_detect::detect_video(video)
+    {
+        match det.status {
+            AiStatus::Ai => badges.push(("[AI]", theme.ai_badge)),
+            AiStatus::UsesAi => badges.push(("[AI+]", theme.link)),
+            AiStatus::Suspected => badges.push(("[AI?]", theme.warning)),
+        }
+    }
+    let badges_w: usize = badges.iter().map(|(b, _)| b.len() + 1).sum();
+
+    let avail_title = (rect.width as usize)
+        .saturating_sub(2 + dur_w + badges_w + 1)
+        .max(8);
+    let title_text = fit_text(&video.title.replace(['\r', '\n', '\t'], " "), avail_title);
+    let title_style = Style::default()
+        .fg(theme.text)
+        .bg(row_bg)
+        .add_modifier(if highlighted {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        });
+
+    let mut l1_spans = vec![marker, Span::styled(title_text, title_style)];
+    for (b, col) in badges {
+        l1_spans.push(Span::styled(" ", bg_style));
+        l1_spans.push(Span::styled(
+            b,
+            Style::default()
+                .fg(col)
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(l1_spans)).style(bg_style),
+        Rect::new(rect.x, rect.y, rect.width.saturating_sub(dur_w as u16), 1),
+    );
+    if dur_w > 0 && (dur_w as u16) < rect.width {
+        let dur_style = if video.is_live {
+            Style::default()
+                .fg(theme.live)
+                .bg(row_bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text2).bg(row_bg)
+        };
+        frame.render_widget(
+            Paragraph::new(dur_str).style(dur_style),
+            Rect::new(rect.x + rect.width - dur_w as u16, rect.y, dur_w as u16, 1),
+        );
+    }
+
+    // Line 2: Channel • Views • Published • Watched %
+    if rect.height >= 2 {
+        let mut parts: Vec<String> = Vec::new();
+        if !video.channel_name.is_empty() {
+            parts.push(video.channel_name.clone());
+        }
+        if !hide_views
+            && let Some(v) = video.views_text.as_deref().filter(|s| !s.is_empty())
+        {
+            parts.push(v.to_string());
+        }
+        if let Some(p) = video.published_text.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(p.to_string());
+        }
+        if let Some((pos, dur)) = store::playback_position(&video.id)
+            && dur > 1.0
+            && pos > 2.0
+        {
+            let pct = ((pos / dur) * 100.0).clamp(1.0, 100.0) as u32;
+            parts.push(format!("▶ {pct}%"));
+        }
+        let meta = fit_text(&parts.join(" • "), rect.width.saturating_sub(3) as usize);
+        let mut l2 = vec![Span::styled("  ", bg_style)];
+        if video.is_members_only {
+            l2.push(Span::styled("★ ", Style::default().fg(theme.members).bg(row_bg)));
+        }
+        l2.push(Span::styled(meta, Style::default().fg(theme.text3).bg(row_bg)));
+        frame.render_widget(
+            Paragraph::new(Line::from(l2)).style(bg_style),
+            Rect::new(rect.x, rect.y + 1, rect.width, 1),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_preview_pane(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    video: &VideoItem,
+    incognito: bool,
+    mark_ai: bool,
+    hide_views: bool,
     images: &mut ImagePool,
     theme: &Theme,
 ) {
-    let border_style = if highlighted {
-        theme.border_style(true, incognito)
-    } else if selected {
-        Style::default().fg(theme.text2)
-    } else {
-        Style::default().fg(theme.border)
-    };
-    let bg_style = if highlighted {
-        Style::default().bg(theme.surface2)
-    } else {
-        Style::default().bg(theme.surface)
-    };
     let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .style(bg_style);
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+        .borders(Borders::LEFT)
+        .border_style(theme.border_style(false, incognito))
+        .style(Style::default().bg(theme.bg));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
 
-    if inner.width < 6 || inner.height < 4 {
+    let pad = Rect::new(
+        inner.x + 1,
+        inner.y,
+        inner.width.saturating_sub(2),
+        inner.height,
+    );
+    if pad.width < 12 || pad.height < 6 {
         return;
     }
 
-    let meta_lines = 4u16.min(inner.height.saturating_sub(2));
-    let thumb_h = inner.height.saturating_sub(meta_lines);
-    let thumb_rect = Rect::new(inner.x, inner.y, inner.width, thumb_h);
+    // Reserve bottom 7 rows for title + channel + meta + progress + hints
+    let thumb_h = ((pad.width * 9) / 32)
+        .clamp(6, 14)
+        .min(pad.height.saturating_sub(7).max(4));
+    let thumb_rect = Rect::new(pad.x, pad.y, pad.width, thumb_h);
 
-    // ── Thumbnail artwork via ImagePool (Kitty / Sixel / iTerm2 / Sextant 2×3) ──
     let thumb_url = if video.thumbnail.is_empty() && !video.id.is_empty() {
         format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", video.id)
     } else {
@@ -141,145 +289,108 @@ fn render_single_card(
     };
     images.render_url(&thumb_url, frame, thumb_rect, Style::default().bg(theme.chip));
 
-    // ── Overlay corner badges on thumbnail (only if non-bitmap or top/bottom strip) ──
-    if !images.protocol().is_native_bitmap() && thumb_rect.height >= 2 {
-        // Top-left AI badge (if enabled).
-        if mark_ai
-            && let Some(det) = ai_detect::detect_video(video)
-        {
-            let (badge, color) = match det.status {
-                AiStatus::Ai => (" AI ", theme.ai_badge),
-                AiStatus::UsesAi => (" AI+ ", theme.link),
-                AiStatus::Suspected => (" AI? ", theme.warning),
-            };
-            let bw = UnicodeWidthStr::width(badge) as u16;
-            if bw <= thumb_rect.width {
-                frame.render_widget(
-                    Paragraph::new(badge).style(
-                        Style::default()
-                            .fg(theme.bg)
-                            .bg(color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Rect::new(thumb_rect.x, thumb_rect.y, bw, 1),
-                );
-            }
-        }
+    let mut y = thumb_rect.y + thumb_rect.height + 1;
+    let max_y = pad.y + pad.height;
+    let w = pad.width as usize;
 
-        // Top-right offline / live badge.
-        let is_offline = offline::info_for(&video.id).is_some();
-        let right_badge = if video.is_live {
-            Some((" ● LIVE ", theme.live))
-        } else if is_offline {
-            Some((" Offline ", theme.offline_badge))
-        } else {
-            None
-        };
-        if let Some((text, color)) = right_badge {
-            let bw = UnicodeWidthStr::width(text) as u16;
-            if bw <= thumb_rect.width {
-                frame.render_widget(
-                    Paragraph::new(text).style(
-                        Style::default()
-                            .fg(theme.accent_fg)
-                            .bg(color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Rect::new(thumb_rect.x + thumb_rect.width - bw, thumb_rect.y, bw, 1),
-                );
-            }
-        }
-
-        // Bottom-right duration + watched progress bar.
-        let bottom_y = thumb_rect.y + thumb_rect.height - 1;
-        if let Some((pos, dur)) = store::playback_position(&video.id)
-            && dur > 1.0
-            && pos > 2.0
-        {
-            let ratio = (pos / dur).clamp(0.0, 1.0);
-            let filled = ((thumb_rect.width as f64) * ratio).round() as usize;
-            let bar = format!(
-                "{}{}",
-                "━".repeat(filled.min(thumb_rect.width as usize)),
-                "─".repeat((thumb_rect.width as usize).saturating_sub(filled))
-            );
-            frame.render_widget(
-                Paragraph::new(bar).style(Style::default().fg(theme.accent).bg(theme.bg)),
-                Rect::new(thumb_rect.x, bottom_y, thumb_rect.width, 1),
-            );
-        }
-        if let Some(dur_text) = video.duration_text.as_deref().filter(|s| !s.is_empty())
-            && !video.is_live
-        {
-            let dur = format!(" {dur_text} ");
-            let dw = UnicodeWidthStr::width(dur.as_str()) as u16;
-            if dw <= thumb_rect.width {
-                frame.render_widget(
-                    Paragraph::new(dur).style(
-                        Style::default()
-                            .fg(theme.text)
-                            .bg(theme.bg)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Rect::new(thumb_rect.x + thumb_rect.width - dw, bottom_y, dw, 1),
-                );
-            }
-        }
-    }
-
-    // ── Title (up to 2 wrapped lines) + Channel + Meta ──
-    let meta_y = inner.y + thumb_h;
-    let w = inner.width as usize;
-    let (title_l1, title_l2) = split_two_lines(&video.title, w);
-    let title_style = Style::default()
-        .fg(theme.text)
-        .bg(bg_style.bg.unwrap_or(theme.surface))
-        .add_modifier(if highlighted { Modifier::BOLD } else { Modifier::empty() });
-
-    if meta_y < inner.y + inner.height {
+    // Wrapped title (2 lines)
+    let (l1, l2) = split_two_lines(&video.title, w);
+    if y < max_y {
         frame.render_widget(
-            Paragraph::new(title_l1).style(title_style),
-            Rect::new(inner.x, meta_y, inner.width, 1),
+            Paragraph::new(l1).style(
+                Style::default()
+                    .fg(theme.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Rect::new(pad.x, y, pad.width, 1),
         );
+        y += 1;
     }
-    if meta_y + 1 < inner.y + inner.height {
+    if !l2.is_empty() && y < max_y {
         frame.render_widget(
-            Paragraph::new(title_l2).style(title_style),
-            Rect::new(inner.x, meta_y + 1, inner.width, 1),
+            Paragraph::new(l2).style(
+                Style::default()
+                    .fg(theme.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Rect::new(pad.x, y, pad.width, 1),
         );
+        y += 1;
     }
-    if meta_y + 2 < inner.y + inner.height {
-        let ch = fit_text(&video.channel_name, w);
+
+    // Channel
+    if y < max_y {
         frame.render_widget(
-            Paragraph::new(ch).style(Style::default().fg(theme.text2).bg(bg_style.bg.unwrap_or(theme.surface))),
-            Rect::new(inner.x, meta_y + 2, inner.width, 1),
+            Paragraph::new(fit_text(&video.channel_name, w))
+                .style(Style::default().fg(theme.link)),
+            Rect::new(pad.x, y, pad.width, 1),
         );
+        y += 1;
     }
-    if meta_y + 3 < inner.y + inner.height {
-        let mut parts: Vec<&str> = Vec::new();
+
+    // Views / Date / Duration / Badges
+    if y < max_y {
+        let mut parts: Vec<String> = Vec::new();
+        if video.is_live {
+            parts.push("● LIVE".into());
+        } else if let Some(d) = video.duration_text.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(d.into());
+        }
         if !hide_views
             && let Some(v) = video.views_text.as_deref().filter(|s| !s.is_empty())
         {
-            parts.push(v);
+            parts.push(v.into());
         }
         if let Some(p) = video.published_text.as_deref().filter(|s| !s.is_empty()) {
-            parts.push(p);
+            parts.push(p.into());
         }
-        if video.is_live {
-            parts.push("LIVE");
+        if offline::info_for(&video.id).is_some() {
+            parts.push("Offline".into());
         }
-        let meta = fit_text(&parts.join(" • "), w);
-        let line = if video.is_members_only {
-            Line::from(vec![
-                Span::styled("★ ", Style::default().fg(theme.members)),
-                Span::styled(meta, Style::default().fg(theme.text3)),
-            ])
-        } else {
-            Line::from(Span::styled(meta, Style::default().fg(theme.text3)))
-        };
+        if mark_ai
+            && let Some(det) = ai_detect::detect_video(video)
+        {
+            parts.push(
+                match det.status {
+                    AiStatus::Ai => "AI",
+                    AiStatus::UsesAi => "AI+",
+                    AiStatus::Suspected => "AI?",
+                }
+                .into(),
+            );
+        }
         frame.render_widget(
-            Paragraph::new(line).style(bg_style),
-            Rect::new(inner.x, meta_y + 3, inner.width, 1),
+            Paragraph::new(fit_text(&parts.join(" • "), w)).style(theme.muted()),
+            Rect::new(pad.x, y, pad.width, 1),
+        );
+        y += 1;
+    }
+
+    // Watched progress bar if any
+    if y < max_y
+        && let Some((pos, dur)) = store::playback_position(&video.id)
+        && dur > 1.0
+        && pos > 2.0
+    {
+        let ratio = (pos / dur).clamp(0.0, 1.0);
+        let filled = ((pad.width as f64) * ratio).round() as usize;
+        let bar = format!(
+            "{}{}",
+            "━".repeat(filled.min(w)),
+            "─".repeat(w.saturating_sub(filled))
+        );
+        frame.render_widget(
+            Paragraph::new(bar).style(Style::default().fg(theme.accent)),
+            Rect::new(pad.x, y, pad.width, 1),
+        );
+    }
+
+    // Bottom quick keybind hint
+    if max_y > y + 1 {
+        frame.render_widget(
+            Paragraph::new(fit_text("Enter:Watch  a:Audio  m:Actions  d:Dl", w))
+                .style(Style::default().fg(theme.text3)),
+            Rect::new(pad.x, max_y - 1, pad.width, 1),
         );
     }
 }

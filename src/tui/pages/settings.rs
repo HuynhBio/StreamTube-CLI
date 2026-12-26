@@ -73,7 +73,7 @@ impl SettingsSection {
             Self::SponsorAndFilters => "SponsorBlock & Filters",
             Self::DownloadsAndExternal => "Downloads & External",
             Self::OfflineStorage => "Offline Storage",
-            Self::Shortcuts => "Shortcuts (51)",
+            Self::Shortcuts => "Shortcuts",
             Self::AccountsAndProfiles => "Accounts & Profiles",
             Self::BackupAndPrivacy => "Backup & Privacy",
         }
@@ -560,6 +560,9 @@ impl SettingsState {
                     ),
                 ];
                 for &action in shortcuts::ALL {
+                    if !crate::tui::widgets::overlays::is_terminal_shortcut(action) {
+                        continue;
+                    }
                     let is_rec = self.recording_shortcut == Some(action);
                     let bind = if is_rec {
                         "⏺ Press new key… [Esc cancel]".to_string()
@@ -1016,11 +1019,15 @@ mod tests {
         let mut st = SettingsState::default();
         let settings = store::settings_snapshot();
 
-        // Shortcuts section contains Vim toggle + Reset all + all 51 actions = 53 rows.
+        // Shortcuts section contains Vim toggle + Reset all + terminal-relevant shortcuts.
         st.section = SettingsSection::Shortcuts;
         let shortcut_rows = st.visible_rows(&settings, ImageProtocol::Sextant, false);
-        assert_eq!(shortcut_rows.len(), shortcuts::ALL.len() + 2);
-        assert_eq!(shortcuts::ALL.len(), 51);
+        let expected_term_shortcuts = shortcuts::ALL
+            .iter()
+            .filter(|&&a| crate::tui::widgets::overlays::is_terminal_shortcut(a))
+            .count();
+        assert_eq!(shortcut_rows.len(), expected_term_shortcuts + 2);
+        assert!(expected_term_shortcuts < shortcuts::ALL.len());
 
         // Instant live search finds matches across sections.
         st.search_query = "sponsor".into();

@@ -13,52 +13,51 @@ impl TuiApp {
         frame.render_widget(Block::default().style(self.theme.base()), area);
 
         let settings = store::settings_snapshot();
-        let show_tabs = self.tabs.len() > 1 || settings.always_show_tab_bar;
+        let on_watch_or_shorts = matches!(
+            self.active_tab().page,
+            PageState::Watch(_) | PageState::Shorts(_)
+        );
+        let show_now_playing = !on_watch_or_shorts
+            && !self.mini_dismissed
+            && self
+                .players
+                .active_session()
+                .is_some_and(|s| s.has_video());
 
         let vert = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(2),
-                Constraint::Length(if show_tabs { 1 } else { 0 }),
+                Constraint::Length(1),
                 Constraint::Min(5),
+                Constraint::Length(if show_now_playing { 1 } else { 0 }),
                 Constraint::Length(1),
             ])
             .split(area);
 
         let top_area = vert[0];
-        let tab_area = vert[1];
-        let body_area = vert[2];
+        let body_area = vert[1];
+        let now_playing_area = vert[2];
         let status_area = vert[3];
 
+        let active_downloads = downloads::jobs()
+            .lock()
+            .iter()
+            .filter(|j| matches!(j.status, JobStatus::Queued | JobStatus::Running))
+            .count();
+        let net_offline = offline::is_network_offline();
+
+        let tab_ref = &self.tabs[self.active_tab];
         let top_view = TopBarView {
+            route_title: &tab_ref.title,
             search_query: &self.search_query,
             search_focused: self.focus == FocusArea::Search,
-            can_back: !self.active_tab().history.is_empty(),
-            can_forward: !self.active_tab().forward.is_empty(),
             incognito_global: incognito::global_active(),
-            incognito_tab: self.active_tab().incognito,
-            loading: self.active_tab().is_loading(),
-            language_code: settings.app_language.code(),
-            sidebar_open: self.sidebar_expanded,
+            incognito_tab: tab_ref.incognito,
+            loading: tab_ref.is_loading(),
+            active_downloads,
+            offline: net_offline,
         };
         let search_rect = render_top_bar(frame, top_area, &top_view, &self.theme, &mut self.hits);
-
-        if show_tabs {
-            let tab_displays: Vec<TabDisplay<'_>> = self
-                .tabs
-                .iter()
-                .enumerate()
-                .map(|(i, tab)| TabDisplay {
-                    title: &tab.title,
-                    icon: tab.icon(),
-                    active: i == self.active_tab,
-                    pinned: tab.pinned,
-                    incognito: tab.incognito,
-                    playing: tab.playing,
-                })
-                .collect();
-            render_tab_bar(frame, tab_area, &tab_displays, &self.theme, &mut self.hits);
-        }
 
         let sidebar_mode = SidebarMode::for_width(area.width, self.sidebar_expanded);
         let sidebar_w = sidebar_mode.width();
@@ -72,11 +71,6 @@ impl TuiApp {
         } else {
             store::subscriptions()
         };
-        let active_downloads = downloads::jobs()
-            .lock()
-            .iter()
-            .filter(|j| matches!(j.status, JobStatus::Queued | JobStatus::Running))
-            .count();
         let active_route = self.active_tab().route.clone();
         let active_incog = self.active_tab().incognito || incognito::global_active();
         if sidebar_w > 0 {
@@ -94,29 +88,12 @@ impl TuiApp {
             render_sidebar(frame, body_cols[0], &sidebar_view, &self.theme, &mut self.hits);
         }
 
-        let mut embed_rect = self.render_page_body(frame, body_cols[1]);
+        let embed_rect = self.render_page_body(frame, body_cols[1]);
 
-        let on_watch_or_shorts = matches!(
-            self.active_tab().page,
-            PageState::Watch(_) | PageState::Shorts(_)
-        );
-        if !on_watch_or_shorts
-            && !self.mini_dismissed
-            && settings.miniplayer_on_leave
-            && let Some(sess) = self.players.active_session_mut()
-            && sess.has_video()
+        if show_now_playing
+            && let Some(sess) = self.players.active_session()
         {
-            let mini_embed = render_mini_player(
-                frame,
-                body_area,
-                sess,
-                &mut self.images,
-                &self.theme,
-                &mut self.hits,
-            );
-            if sess.active_mode == RenderMode::EmbeddedWid {
-                embed_rect = mini_embed;
-            }
+            render_now_playing_bar(frame, now_playing_area, sess, &self.theme, &mut self.hits);
         }
 
         render_status_bar(
@@ -124,8 +101,8 @@ impl TuiApp {
             status_area,
             self.images.protocol(),
             self.vim_mode,
-            offline::is_network_offline(),
-            self.tooltip.as_deref(),
+            net_offline,
+            None,
             &self.theme,
             &mut self.hits,
         );
@@ -222,6 +199,9 @@ impl TuiApp {
                 ),
                 ModalState::FileBrowser(fb) => {
                     render_file_browser(frame, area, fb, &self.theme, &mut self.hits);
+                }
+                ModalState::CommandPalette { query, selected } => {
+                    render_command_palette(frame, area, query, *selected, &self.theme, &mut self.hits);
                 }
             }
         }

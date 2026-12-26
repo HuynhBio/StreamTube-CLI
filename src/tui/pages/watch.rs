@@ -378,14 +378,14 @@ pub fn render_watch_page(
         // User scrolled down: main left column shows interactive description + virtualized comments.
         render_scrolled_details(frame, left_area, state, sess, theme, hits);
     } else {
-        // Normal watch layout: Video viewport + Heatmap/Seekbar + Controls + Title strip.
+        // Normal watch layout: Video viewport + Heatmap/Seekbar + 1-line Status/Controls + Compact Title.
         let left_chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Min(8),
                 Constraint::Length(2),
+                Constraint::Length(1),
                 Constraint::Length(2),
-                Constraint::Length(3),
             ])
             .split(left_area);
 
@@ -395,7 +395,6 @@ pub fn render_watch_page(
         let meta_area = left_chunks[3];
 
         // ── Video Viewport ──
-        let ambient_col = theme.ambient_border(sess.ambient_rgb.map(|c| c.to_tuple()));
         let vid_block = Block::default()
             .title(format!(
                 " {} [{}] ",
@@ -403,7 +402,7 @@ pub fn render_watch_page(
                 sess.active_mode.label()
             ))
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(ambient_col))
+            .border_style(Style::default().fg(theme.border))
             .style(Style::default().bg(Color::Rgb(0, 0, 0)));
         let inner = vid_block.inner(video_area);
         frame.render_widget(vid_block, video_area);
@@ -511,14 +510,6 @@ pub fn render_watch_page(
 
     // ── Side Panel: Queue / Chapters / Up Next / Details ──
     let side_visible_rows = render_side_panel(frame, side_area, state, sess, theme, hits);
-
-    // ── Auto-Scroll Mini-Player (bottom-right) ──
-    if state.scroll_mini_active() {
-        let mini_embed = render_mini_player(frame, area, sess, images, theme, hits);
-        if sess.active_mode == RenderMode::EmbeddedWid {
-            embed_rect = mini_embed;
-        }
-    }
 
     WatchRenderOutput {
         embed_rect,
@@ -869,156 +860,64 @@ fn render_controls_strip(
         return;
     }
 
-    let ab_lbl = match (sess.ab_a, sess.ab_b) {
-        (Some(a), Some(b)) => format!(" A-B {}-{} ", format_time(a), format_time(b)),
-        (Some(a), None) => format!(" A:{} [B] ", format_time(a)),
-        _ => " A-B ".to_string(),
-    };
-    let ab_act = match (sess.ab_a, sess.ab_b) {
-        (None, _) => WatchAction::MarkA,
-        (Some(_), None) => WatchAction::MarkB,
-        (Some(_), Some(_)) => WatchAction::ClearAb,
-    };
-
-    let row1: Vec<(String, Style, WatchAction)> = vec![
-        (
-            if sess.paused { " ▶ ".into() } else { " ⏸ ".into() },
-            theme.accent_pill(),
-            WatchAction::TogglePause,
-        ),
-        (" ⏮ ".into(), theme.chip_style(false), WatchAction::PrevVideo),
-        (" ⏭ ".into(), theme.chip_style(false), WatchAction::NextVideo),
-        (
-            format!(" {} ", sess.active_mode.label()),
-            theme.chip_style(true),
-            WatchAction::CycleRenderMode,
-        ),
-        (
-            format!(" {}p ", sess.quality),
-            theme.chip_style(false),
-            WatchAction::CycleQuality,
-        ),
-        (
-            format!(" {:.2}x ", sess.speed),
-            theme.chip_style((sess.speed - 1.0).abs() > 0.01),
-            WatchAction::StepSpeed,
-        ),
-        (
-            " CC ".to_string(),
-            theme.chip_style(sess.captions_enabled),
-            WatchAction::CycleCaptionTrack,
-        ),
-        (
-            " 🌐Sub ".to_string(),
-            theme.chip_style(store::settings_snapshot().sub_translate),
-            WatchAction::ToggleSubTranslate,
-        ),
-        (
-            " ↻ ".to_string(),
-            theme.chip_style(sess.loop_video),
-            WatchAction::ToggleLoop,
-        ),
-        (
-            " 🎵 ".to_string(),
-            theme.chip_style(sess.shazam_busy || sess.shazam_result.is_some()),
-            WatchAction::SetSideTab(WatchSideTab::Music),
-        ),
-        (
-            " 📡Cast ".to_string(),
-            theme.chip_style(crate::core::lan_cast::url().is_some()),
-            WatchAction::OpenLanCast,
-        ),
-    ];
-
-    let mut x = area.x;
-    for (lbl, style, act) in row1 {
-        let w = UnicodeWidthStr::width(lbl.as_str()) as u16;
-        if x + w > area.x + area.width {
-            break;
-        }
-        let r = Rect::new(x, area.y, w, 1);
-        frame.render_widget(Paragraph::new(lbl).style(style), r);
-        hits.push(r, HitAction::Watch(act));
-        x += w + 1;
-    }
-
-    if sess.is_live {
-        let live_lbl = " 🔴 LIVE ";
-        let lw = UnicodeWidthStr::width(live_lbl) as u16;
-        if x + lw <= area.x + area.width {
-            let r = Rect::new(x, area.y, lw, 1);
-            frame.render_widget(
-                Paragraph::new(live_lbl).style(
-                    Style::default()
-                        .fg(theme.accent_fg)
-                        .bg(theme.live)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                r,
-            );
-            hits.push(r, HitAction::Watch(WatchAction::JumpToLive));
-        }
-    }
-
-    if area.height < 2 {
-        return;
-    }
-
+    let play_glyph = if sess.paused { "▶ Paused" } else { "⏸ Playing" };
     let vol_lbl = if sess.muted {
-        " 🔇 0% ".to_string()
+        "🔇 0%".to_string()
     } else {
-        format!(" 🔊 {:.0}% ", sess.volume)
+        format!("🔊 {:.0}%", sess.volume)
     };
-    let row2: Vec<(String, Style, WatchAction)> = vec![
-        (
-            format!(" Crop:{} ", sess.aspect_mode),
-            theme.chip_style(sess.aspect_mode != "original"),
-            WatchAction::CycleAspect,
-        ),
-        (
-            format!(" Rot:{}° ", sess.rotation),
-            theme.chip_style(sess.rotation != 0),
-            WatchAction::RotateVideo,
-        ),
-        (
-            ab_lbl,
-            theme.chip_style(sess.ab_a.is_some()),
-            ab_act,
-        ),
-        (
-            format!(" EQ:{} ", playback_logic::eq_label(&sess.eq_preset)),
-            theme.chip_style(sess.eq_preset != "flat"),
-            WatchAction::CycleEq,
-        ),
-        (
-            " Norm ".to_string(),
-            theme.chip_style(sess.normalize_volume),
-            WatchAction::ToggleNormalize,
-        ),
-        (
-            " Stats ".to_string(),
-            theme.chip_style(sess.show_stats),
-            WatchAction::ToggleStats,
-        ),
+    let mut parts: Vec<String> = vec![
+        play_glyph.to_string(),
+        sess.active_mode.label().to_string(),
+        format!("{}p", sess.quality),
+        format!("{:.2}x", sess.speed),
+        vol_lbl,
     ];
-
-    let mut x2 = area.x;
-    let y2 = area.y + 1;
-    frame.render_widget(
-        Paragraph::new(vol_lbl.clone()).style(theme.muted()),
-        Rect::new(x2, y2, UnicodeWidthStr::width(vol_lbl.as_str()) as u16, 1),
-    );
-    x2 += UnicodeWidthStr::width(vol_lbl.as_str()) as u16 + 1;
-
-    for (lbl, style, act) in row2 {
-        let w = UnicodeWidthStr::width(lbl.as_str()) as u16;
-        if x2 + w > area.x + area.width {
-            break;
+    if sess.captions_enabled {
+        if store::settings_snapshot().sub_translate {
+            parts.push("CC+Tr".into());
+        } else {
+            parts.push("CC".into());
         }
-        let r = Rect::new(x2, y2, w, 1);
-        frame.render_widget(Paragraph::new(lbl).style(style), r);
-        hits.push(r, HitAction::Watch(act));
-        x2 += w + 1;
+    }
+    if sess.loop_video {
+        parts.push("Loop".into());
+    }
+    if let (Some(a), Some(b)) = (sess.ab_a, sess.ab_b) {
+        parts.push(format!("A-B {}-{}", format_time(a), format_time(b)));
+    } else if let Some(a) = sess.ab_a {
+        parts.push(format!("A:{}", format_time(a)));
+    }
+    if sess.eq_preset != "flat" {
+        parts.push(format!("EQ:{}", playback_logic::eq_label(&sess.eq_preset)));
+    }
+    if sess.is_live {
+        parts.push("● LIVE".into());
+    }
+
+    let hint = " Space:Play  v:Mode  c:CC  ::Cmd ";
+    let hint_w = UnicodeWidthStr::width(hint) as u16;
+    let show_hint = area.width > hint_w + 26;
+    let left_w = if show_hint {
+        area.width.saturating_sub(hint_w)
+    } else {
+        area.width
+    };
+
+    let status_line = format!(" {}", parts.join(" • "));
+    let left_rect = Rect::new(area.x, area.y, left_w, 1);
+    frame.render_widget(
+        Paragraph::new(fit_text(&status_line, left_w as usize))
+            .style(Style::default().fg(theme.text2).bg(theme.surface)),
+        left_rect,
+    );
+    hits.push(left_rect, HitAction::Watch(WatchAction::TogglePause));
+
+    if show_hint {
+        frame.render_widget(
+            Paragraph::new(hint).style(Style::default().fg(theme.text3).bg(theme.surface)),
+            Rect::new(area.x + left_w, area.y, hint_w, 1),
+        );
     }
 }
 
@@ -1781,107 +1680,97 @@ fn render_up_next_panel(
     vis
 }
 
-/// Renders the bottom-right Terminal Mini-Player (works for BOTH Alacritty `EmbeddedWid`
-/// and `InlineTerminal` Sextant `2×3` frames!) and returns its inner video rect for `--wid` sync.
-pub fn render_mini_player(
+/// Renders a sleek 1-line persistent "Now Playing" bar above the status bar
+/// whenever playback continues in the background, never occluding list content.
+pub fn render_now_playing_bar(
     frame: &mut Frame<'_>,
-    bounds: Rect,
-    sess: &mut PlayerSession,
-    images: &mut ImagePool,
+    area: Rect,
+    sess: &PlayerSession,
     theme: &Theme,
     hits: &mut HitMap,
-) -> Option<Rect> {
-    if bounds.width < 34 || bounds.height < 12 || !sess.has_video() {
-        return None;
+) {
+    if area.height == 0 || area.width < 20 || !sess.has_video() {
+        return;
     }
-    let w = 38u16.min(bounds.width.saturating_sub(4));
-    let h = 11u16.min(bounds.height.saturating_sub(4));
-    let rect = Rect::new(
-        bounds.x + bounds.width.saturating_sub(w + 1),
-        bounds.y + bounds.height.saturating_sub(h + 2),
-        w,
-        h,
-    );
+    let bar_bg = theme.surface2;
+    let base_style = Style::default().fg(theme.text).bg(bar_bg);
+    frame.render_widget(Block::default().style(base_style), area);
 
-    frame.render_widget(Clear, rect);
+    let y = area.y;
+    let play_lbl = if sess.paused { " ♪ ▶ " } else { " ♪ ⏸ " };
+    let play_w = UnicodeWidthStr::width(play_lbl) as u16;
+    let play_rect = Rect::new(area.x, y, play_w, 1);
+    frame.render_widget(
+        Paragraph::new(play_lbl).style(
+            Style::default()
+                .fg(theme.accent)
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        play_rect,
+    );
+    hits.push(play_rect, HitAction::Watch(WatchAction::TogglePause));
+
+    let time_s = format!(
+        " [{}/{}] ",
+        format_time(sess.time),
+        format_time(sess.duration)
+    );
+    let actions_s = if area.width >= 76 {
+        " [Enter:Watch] [×] "
+    } else {
+        " [⤢] [×] "
+    };
+    let close_w = 4u16;
+    let exp_w = (UnicodeWidthStr::width(actions_s) as u16).saturating_sub(close_w);
+    let right_w = UnicodeWidthStr::width(time_s.as_str()) as u16 + exp_w + close_w;
+
     let title = sess
         .video
         .as_ref()
-        .map(|v| v.title.as_str())
-        .unwrap_or("Mini-player");
-    let block = Block::default()
-        .title(format!(" ▶ {} ", fit_text(title, w.saturating_sub(8) as usize)))
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.accent))
-        .style(theme.surface_style());
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
-
-    if inner.height < 3 {
-        return None;
-    }
-    let vid_rect = Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(2));
-    let bar_y = inner.y + vid_rect.height;
-
-    let mut embed_target = None;
-    match sess.active_mode {
-        RenderMode::EmbeddedWid => {
-            embed_target = Some(vid_rect);
-            frame.render_widget(
-                Block::default().style(Style::default().bg(Color::Rgb(0, 0, 0))),
-                vid_rect,
-            );
-        }
-        RenderMode::InlineTerminal => {
-            let mode = images.protocol().block_mode().unwrap_or(BlockMode::Sextant);
-            sess.update_inline_frame(vid_rect.width, vid_rect.height, mode);
-            if let Some(grid) = &sess.inline_grid {
-                frame.render_widget(grid, vid_rect);
+        .map(|v| {
+            if v.channel_name.is_empty() {
+                v.title.clone()
+            } else {
+                format!("{} — {}", v.title, v.channel_name)
             }
-        }
-        _ => {
-            let thumb = sess
-                .video
-                .as_ref()
-                .map(|v| v.thumbnail.clone())
-                .unwrap_or_default();
-            images.render_url(&thumb, frame, vid_rect, Style::default().bg(theme.chip));
-        }
+        })
+        .unwrap_or_else(|| "Now Playing".into());
+
+    let title_x = area.x + play_w;
+    let title_w = area.width.saturating_sub(play_w + right_w);
+    if title_w > 4 {
+        let tr = Rect::new(title_x, y, title_w, 1);
+        frame.render_widget(
+            Paragraph::new(fit_text(&title, title_w as usize))
+                .style(Style::default().fg(theme.text).bg(bar_bg).add_modifier(Modifier::BOLD)),
+            tr,
+        );
+        hits.push(tr, HitAction::Watch(WatchAction::ExpandMiniPlayer));
     }
 
-    // Mini controls bar: [▶/⏸] [⏭]  01:20/05:00  [⤢] [×]
-    let mut cx = inner.x;
-    for (lbl, act) in [
-        (if sess.paused { "▶ " } else { "⏸ " }, WatchAction::TogglePause),
-        ("⏭ ", WatchAction::NextVideo),
-    ] {
-        let bw = UnicodeWidthStr::width(lbl) as u16;
-        let r = Rect::new(cx, bar_y, bw, 1);
-        frame.render_widget(Paragraph::new(lbl).style(theme.accent_pill()), r);
-        hits.push(r, HitAction::Watch(act));
-        cx += bw + 1;
-    }
-
-    let time_s = format!("{}/{}", format_time(sess.time), format_time(sess.duration));
-    let right_w = 7u16;
-    let time_w = (inner.x + inner.width).saturating_sub(cx + right_w);
+    let time_x = area.x + area.width.saturating_sub(right_w);
+    let time_w = UnicodeWidthStr::width(time_s.as_str()) as u16;
     frame.render_widget(
-        Paragraph::new(fit_text(&time_s, time_w as usize)).style(theme.muted()),
-        Rect::new(cx, bar_y, time_w, 1),
+        Paragraph::new(time_s).style(Style::default().fg(theme.text2).bg(bar_bg)),
+        Rect::new(time_x, y, time_w, 1),
     );
 
-    let exp_r = Rect::new(inner.x + inner.width - 6, bar_y, 3, 1);
-    frame.render_widget(Paragraph::new(" ⤢ ").style(theme.chip_style(false)), exp_r);
-    hits.push(exp_r, HitAction::Watch(WatchAction::ExpandMiniPlayer));
-
-    let close_r = Rect::new(inner.x + inner.width - 3, bar_y, 3, 1);
+    let exp_x = time_x + time_w;
+    let exp_lbl = if area.width >= 76 { " [Enter:Watch]" } else { " [⤢]" };
+    let exp_rect = Rect::new(exp_x, y, exp_w, 1);
     frame.render_widget(
-        Paragraph::new(" × ").style(Style::default().fg(theme.error).bg(theme.chip)),
-        close_r,
+        Paragraph::new(exp_lbl).style(Style::default().fg(theme.link).bg(bar_bg)),
+        exp_rect,
     );
-    hits.push(close_r, HitAction::Watch(WatchAction::DismissMiniPlayer));
+    hits.push(exp_rect, HitAction::Watch(WatchAction::ExpandMiniPlayer));
 
-    embed_target
+    let close_rect = Rect::new(area.x + area.width.saturating_sub(close_w), y, close_w, 1);
+    frame.render_widget(
+        Paragraph::new(" [×]").style(Style::default().fg(theme.error).bg(bar_bg)),
+        close_rect,
+    );
+    hits.push(close_rect, HitAction::Watch(WatchAction::DismissMiniPlayer));
 }
 
 #[cfg(test)]

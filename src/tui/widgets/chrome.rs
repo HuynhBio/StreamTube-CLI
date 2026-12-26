@@ -9,7 +9,7 @@ use crate::core::store::{FavoriteChannel, Subscription};
 use crate::tui::image_pool::ImageProtocol;
 use crate::tui::theme::{Theme, fit_text};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
@@ -28,10 +28,12 @@ pub enum SidebarMode {
 }
 
 impl SidebarMode {
+    /// Sidebar is hidden by default on terminals so content gets 100% width;
+    /// press `Ctrl+B` to toggle it on demand.
     pub fn for_width(cols: u16, user_expanded: bool) -> Self {
-        if cols < 80 {
+        if !user_expanded || cols < 80 {
             Self::Hidden
-        } else if cols < 110 || !user_expanded {
+        } else if cols < 105 {
             Self::CollapsedRail
         } else {
             Self::Expanded
@@ -47,20 +49,19 @@ impl SidebarMode {
     }
 }
 
-/// View model for rendering the top navigation & search bar.
+/// View model for rendering the 1-row minimal terminal header bar.
 pub struct TopBarView<'a> {
+    pub route_title: &'a str,
     pub search_query: &'a str,
     pub search_focused: bool,
-    pub can_back: bool,
-    pub can_forward: bool,
     pub incognito_global: bool,
     pub incognito_tab: bool,
     pub loading: bool,
-    pub language_code: &'a str,
-    pub sidebar_open: bool,
+    pub active_downloads: usize,
+    pub offline: bool,
 }
 
-/// Renders the responsive 3-row top bar and registers every button's hitbox.
+/// Renders the minimal 1-row terminal header bar (brand + breadcrumb, inline search, concise status badges).
 pub fn render_top_bar(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -68,183 +69,158 @@ pub fn render_top_bar(
     theme: &Theme,
     hits: &mut HitMap,
 ) -> Rect {
-    let block = Block::default()
-        .borders(Borders::BOTTOM)
-        .border_style(theme.border_style(false, view.incognito_global || view.incognito_tab))
-        .style(theme.surface_style());
-    frame.render_widget(block, area);
+    if area.height == 0 || area.width == 0 {
+        return Rect::default();
+    }
+    let incog = view.incognito_global || view.incognito_tab;
+    let bar_bg = if incog { theme.surface2 } else { theme.surface };
+    let bar_style = Style::default().fg(theme.text).bg(bar_bg);
+    frame.render_widget(Block::default().style(bar_style), area);
 
-    let inner = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1).max(1));
-    let compact = inner.width < 96;
+    let y = area.y;
+    let compact = area.width < 92;
 
-    let left_w: u16 = if compact { 14 } else { 28 };
-    let right_w: u16 = if compact { 18 } else { 30 };
-    let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(left_w.min(inner.width / 3)),
-            Constraint::Min(18),
-            Constraint::Length(right_w.min(inner.width / 3)),
-        ])
-        .split(inner);
+    // ── Right badges: [🕵 Incog] [⬇ N] [Offline] [: Cmd] [?] ──
+    let mut right_items: Vec<(String, Style, Option<HitAction>)> = Vec::new();
+    if incog {
+        right_items.push((
+            " [🕵 Incog]".into(),
+            Style::default()
+                .fg(theme.incognito)
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+            Some(HitAction::ToggleIncognito),
+        ));
+    }
+    if view.active_downloads > 0 {
+        right_items.push((
+            format!(" [⬇ {}]", view.active_downloads),
+            Style::default().fg(theme.link).bg(bar_bg),
+            None,
+        ));
+    }
+    if view.offline {
+        right_items.push((
+            " [Offline]".into(),
+            Style::default()
+                .fg(theme.error)
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+            None,
+        ));
+    }
+    if !compact {
+        right_items.push((
+            " [: Cmd]".into(),
+            Style::default().fg(theme.text2).bg(bar_bg),
+            None,
+        ));
+    }
+    right_items.push((
+        " [?] ".into(),
+        Style::default().fg(theme.text2).bg(bar_bg),
+        Some(HitAction::ToggleHelp),
+    ));
 
-    // ── Left controls: [≡] [←] [→] [↻] Brand ──
-    let left_area = chunks[0];
-    let mut x = left_area.x + 1;
-    let y = left_area.y;
-
-    let nav_btns: [(&str, bool, HitAction); 4] = [
-        ("≡", true, HitAction::ToggleSidebar),
-        ("←", view.can_back, HitAction::NavBack),
-        ("→", view.can_forward, HitAction::NavForward),
-        (if view.loading { "◌" } else { "↻" }, true, HitAction::Refresh),
-    ];
-    for (glyph, enabled, action) in nav_btns {
-        let label = format!("[{glyph}]");
+    let mut rx = area.x + area.width;
+    for (label, style, action) in right_items.into_iter().rev() {
         let w = UnicodeWidthStr::width(label.as_str()) as u16;
-        if x + w > left_area.x + left_area.width {
-            break;
-        }
-        let style = if enabled {
-            Style::default().fg(theme.text).bg(theme.surface)
-        } else {
-            Style::default().fg(theme.text3).bg(theme.surface)
-        };
-        let rect = Rect::new(x, y, w, 1);
-        frame.render_widget(Paragraph::new(label).style(style), rect);
-        hits.push(rect, action);
-        x += w;
-    }
-
-    if !compact && x + 6 <= left_area.x + left_area.width {
-        x += 1;
-        let rem = (left_area.x + left_area.width).saturating_sub(x);
-        let brand_rect = Rect::new(x, y, rem, 1);
-        let brand = Line::from(vec![
-            Span::styled("▶ ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                fit_text("StreamTube", rem.saturating_sub(2) as usize),
-                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-            ),
-        ]);
-        frame.render_widget(Paragraph::new(brand).style(theme.surface_style()), brand_rect);
-        hits.push(brand_rect, HitAction::BrandHome);
-    }
-
-    // ── Center: Search input box ──
-    let search_area = chunks[1];
-    let search_inner = Rect::new(
-        search_area.x + 1,
-        y,
-        search_area.width.saturating_sub(2),
-        1,
-    );
-    let search_bg = if view.search_focused {
-        theme.surface2
-    } else {
-        theme.bg
-    };
-    let border_col = if view.search_focused {
-        if view.incognito_tab || view.incognito_global {
-            theme.incognito
-        } else {
-            theme.accent
-        }
-    } else {
-        theme.border
-    };
-    let placeholder = t("Search or paste a YouTube link...");
-    let inner_cols = search_inner.width.saturating_sub(6) as usize;
-    let display_text = if view.search_query.is_empty() && !view.search_focused {
-        fit_text(placeholder, inner_cols)
-    } else if view.search_focused {
-        let with_cursor = format!("{}▏", view.search_query);
-        fit_text(&with_cursor, inner_cols)
-    } else {
-        fit_text(view.search_query, inner_cols)
-    };
-    let text_style = if view.search_query.is_empty() && !view.search_focused {
-        Style::default().fg(theme.text3).bg(search_bg)
-    } else {
-        Style::default().fg(theme.text).bg(search_bg)
-    };
-    let line = Line::from(vec![
-        Span::styled("(", Style::default().fg(border_col).bg(search_bg)),
-        Span::styled("🔍 ", Style::default().fg(theme.text2).bg(search_bg)),
-        Span::styled(display_text, text_style),
-        Span::styled(
-            if !view.search_query.is_empty() { " ×)" } else { " )" },
-            Style::default().fg(border_col).bg(search_bg),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(line).style(Style::default().bg(search_bg)), search_inner);
-    hits.push(search_inner, HitAction::FocusSearch);
-    if !view.search_query.is_empty() && search_inner.width > 4 {
-        let clear_rect = Rect::new(search_inner.x + search_inner.width - 3, y, 3, 1);
-        hits.push(clear_rect, HitAction::ClearSearch);
-    }
-
-    // ── Right controls: [🌐 Lang] [🎨] [+] [🕵️] [⚙] [?] ──
-    let right_area = chunks[2];
-    let lang_badge = if compact {
-        "🌐".to_string()
-    } else {
-        format!("🌐{}", view.language_code.to_uppercase())
-    };
-    let incog_active = view.incognito_global || view.incognito_tab;
-    let right_btns: Vec<(String, Style, HitAction)> = vec![
-        (
-            format!("[{lang_badge}]"),
-            Style::default().fg(theme.link).bg(theme.surface),
-            HitAction::OpenTranslateMenu,
-        ),
-        (
-            "[🎨]".into(),
-            Style::default().fg(theme.accent).bg(theme.surface),
-            HitAction::OpenThemeMenu,
-        ),
-        (
-            "[+]".into(),
-            Style::default().fg(theme.text).bg(theme.surface),
-            HitAction::NewTab,
-        ),
-        (
-            "[🕵]".into(),
-            if incog_active {
-                Style::default()
-                    .fg(theme.incognito)
-                    .bg(theme.surface2)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.text2).bg(theme.surface)
-            },
-            HitAction::ToggleIncognito,
-        ),
-        (
-            "[⚙]".into(),
-            Style::default().fg(theme.text).bg(theme.surface),
-            HitAction::OpenSettings,
-        ),
-        (
-            "[?]".into(),
-            Style::default().fg(theme.text2).bg(theme.surface),
-            HitAction::ToggleHelp,
-        ),
-    ];
-
-    let mut rx = right_area.x + right_area.width;
-    for (label, style, action) in right_btns.into_iter().rev() {
-        let w = UnicodeWidthStr::width(label.as_str()) as u16;
-        if rx < right_area.x + w {
+        if rx < area.x + w {
             break;
         }
         rx -= w;
         let rect = Rect::new(rx, y, w, 1);
         frame.render_widget(Paragraph::new(label).style(style), rect);
-        hits.push(rect, action);
+        if let Some(act) = action {
+            hits.push(rect, act);
+        }
+    }
+    let right_edge = rx;
+
+    // ── Left: ▶ StreamTube ▸ <Route> ◌ ──
+    let brand_text = if compact { " ▶ ST " } else { " ▶ StreamTube " };
+    let brand_w = UnicodeWidthStr::width(brand_text) as u16;
+    let brand_rect = Rect::new(area.x, y, brand_w.min(right_edge.saturating_sub(area.x)), 1);
+    frame.render_widget(
+        Paragraph::new(brand_text).style(
+            Style::default()
+                .fg(if incog { theme.incognito } else { theme.accent })
+                .bg(bar_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        brand_rect,
+    );
+    hits.push(brand_rect, HitAction::BrandHome);
+
+    let mut x = brand_rect.x + brand_rect.width;
+    let spin = if view.loading { " ◌" } else { "" };
+    let crumb_raw = format!("▸ {}{spin} ", view.route_title);
+    let max_crumb = right_edge.saturating_sub(x).min(if compact { 18 } else { 30 });
+    if max_crumb >= 4 {
+        let crumb_str = fit_text(&crumb_raw, max_crumb as usize);
+        let cw = UnicodeWidthStr::width(crumb_str.as_str()) as u16;
+        frame.render_widget(
+            Paragraph::new(crumb_str).style(
+                Style::default()
+                    .fg(theme.text)
+                    .bg(bar_bg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Rect::new(x, y, cw.min(max_crumb), 1),
+        );
+        x += cw.min(max_crumb);
     }
 
-    search_inner
+    // ── Center/Remaining: Compact inline search prompt ──
+    let avail_search = right_edge.saturating_sub(x + 1);
+    if avail_search < 10 {
+        return Rect::new(area.x, y, area.width, 1);
+    }
+    let search_rect = Rect::new(x + 1, y, avail_search, 1);
+    let search_bg = if view.search_focused {
+        theme.surface2
+    } else {
+        bar_bg
+    };
+    let inner_cols = search_rect.width.saturating_sub(4) as usize;
+    let (prefix, text, style) = if view.search_focused {
+        (
+            "/ ",
+            fit_text(&format!("{}▏", view.search_query), inner_cols),
+            Style::default()
+                .fg(theme.text)
+                .bg(search_bg)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if !view.search_query.is_empty() {
+        (
+            "/ ",
+            fit_text(view.search_query, inner_cols),
+            Style::default().fg(theme.text2).bg(search_bg),
+        )
+    } else {
+        (
+            "/ ",
+            fit_text(t("Search or paste YouTube URL..."), inner_cols),
+            Style::default().fg(theme.text3).bg(search_bg),
+        )
+    };
+    let line = Line::from(vec![
+        Span::styled(
+            prefix,
+            Style::default()
+                .fg(if view.search_focused { theme.accent } else { theme.text3 })
+                .bg(search_bg),
+        ),
+        Span::styled(text, style),
+    ]);
+    frame.render_widget(
+        Paragraph::new(line).style(Style::default().bg(search_bg)),
+        search_rect,
+    );
+    hits.push(search_rect, HitAction::FocusSearch);
+
+    search_rect
 }
 
 /// Entry inside the live search suggestions dropdown.
@@ -268,13 +244,13 @@ pub fn render_search_suggestions(
         return;
     }
     let max_rows = suggestions.len().min(10) as u16;
-    let popup_h = (max_rows + 2).min(bounds.height.saturating_sub(search_rect.y + 2));
+    let popup_h = (max_rows + 2).min(bounds.height.saturating_sub(search_rect.y + 1));
     if popup_h < 3 {
         return;
     }
     let popup_rect = Rect::new(
         search_rect.x,
-        search_rect.y + 2,
+        search_rect.y + 1,
         search_rect.width.min(bounds.width.saturating_sub(search_rect.x)),
         popup_h,
     );
@@ -658,11 +634,10 @@ pub fn render_status_bar(
         format!(" {tip}")
     } else {
         format!(
-            " [/] {}  [Ctrl+T] {}  [Ctrl+B] {}  [m] {}  [?] {}  [q] {}",
+            " 1-5:{}  /:{}  ::Cmd  m:{}  ?:{}  q:{}",
+            t("Home"),
             t("Search"),
-            t("New tab"),
-            t("Sidebar"),
-            t("Menu"),
+            t("Actions"),
             t("Shortcuts"),
             t("Quit"),
         )
