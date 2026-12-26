@@ -9,12 +9,16 @@
 ## Highlights
 
 - **Dual-Mode Binary (`stube` / `streamtube-cli`)**:
-  - Run `stube` with no arguments for the full interactive **Ratatui TUI** (keyboard, optional **Vim mode**, full mouse clicks/scroll/right-click context menu, browser-style **multi-tabs** with background tab order, pinning, and **Incognito tabs**).
+  - Run `stube` with no arguments for a clean **Terminal-Native Ratatui TUI**: keyboard-first **Command Palette (`:` / `Ctrl+P`)**, direct `1`–`5` page switching, optional **Vim mode**, **Master–Detail split list + single Preview Pane**, **1-row minimal header**, sidebar hidden by default for 100% content width, and a non-occluding **1-line Now Playing bar**.
   - Run `stube <command>` for instant **CLI / headless / `--json`** scripting (`jq`, `fzf`, pipes, SSH servers).
 - **4 Hot-Switchable Video Display Modes (`[v]` while watching)**:
-  1. **Mode A — Embedded Native `libmpv --wid` (4K60 HDR inside Alacritty)**: Pixel-accurate borderless GPU overlay inside Windows Alacritty (`HWND` + `WS_EX_NOACTIVATE` keeping 100% focus in TUI) and Linux X11 (`$WINDOWID` subwindow). Auto-resizes and docks into a **Mini-player** when scrolling!
-  2. **Mode B — Borderless PiP GPU Window**: Always-on-top native `libmpv` window with 2-way TUI shortcut sync + Hyprland/Sway pin IPC on Wayland.
-  3. **Mode C — Pure Inline Terminal Video**: Kitty Graphics, Sixel, or our custom **Unicode 13 Sextant (`2×3`) TrueColor** renderer (3× sharper than Half-block — ideal for Alacritty & SSH!).
+  1. **Mode A — Embedded Native `libmpv --wid` (4K60 HDR)**:
+     - **Windows**: Borderless GPU overlay (`HWND` + `WS_EX_NOACTIVATE`) on a dedicated Win32 message-pump thread (freeze-free maximize/resize) keeping 100% focus in TUI.
+     - **Linux X11 (`i3`, `leftwm`, `bspwm`, `dwm`, `awesomewm`, ...)**: Native `$WINDOWID` child subwindow — never tiled by the WM and automatically follows workspaces.
+  2. **Mode B — Borderless PiP GPU Window**: Always-on-top native `libmpv` window with 2-way TUI shortcut sync + automatic `niri msg` / `hyprctl` / `swaymsg` floating/pin IPC on Wayland.
+  3. **Mode C — Pure Inline Terminal Video**:
+     - **Kitty Graphics Protocol HD (`/dev/shm` `t=s`)** on **Kitty**, **Ghostty**, and **WezTerm**: pixel-accurate HD video aligned inside terminal cells even on pure Wayland (`niri`, `Hyprland`, `Sway`) without X11 `--wid`!
+     - Automatic fallback to **Unicode 13 Sextant (`2×3`) TrueColor** (3× sharper than Half-block — ideal for Alacritty & SSH).
   4. **Mode D — Audio-Only / Music Mode (`vid=no`)**: ~0% video CPU with cover art, live bilingual lyrics/subtitles, EQ, loudness normalization, and Shazam v2 music ID.
 - **Complete Feature Parity with Stream-Tube-Desktop**:
   - **Ad-free playback**, **SponsorBlock** (auto-skip, mute, ask, interactive `Unskip` / `Upvote` / `Downvote` toasts), **DeArrow**, **Return YouTube Dislike**, and **AI Video Detection** badges.
@@ -28,20 +32,22 @@
 
 ---
 
-## TUI Showcase
+## TUI Showcase (Terminal-Native)
 
 ```text
-┌─ [≡] [←][→][↻] StreamTube ── [🔍 Search or paste YouTube URL...        ] ── [🌐 EN][+][🕵][⚙] ─┐
-├─ [🏠 Home ×] [▶ Rust Systems - LIVE ×] [⚡ Shorts ×] [+] ───────────────────────────────────────┤
-│ 🏠 Home          │ ┌───────────────────────────────────────┬──────────────────────────────────┐ │
-│ ⚡ Shorts        │ │       ▶ [WID 4K / Inline 2×3]         │ 💬Chat │ 💬(1.2K) │ Q(12) │ 🎵(2)│ │
-│ 📺 Subscriptions │ │  ┌─────────────────────────────────┐  │ [Top chat] [All chat] [🌐 ON]    │ │
-│ 👤 You           │ │  │ Zero-cost abstractions          │  │ 🔧alex: Great stream!            │ │
-│ ── Pinned ──     │ │  │ Trừu tượng không chi phí        │  │   ↳ Tuyệt vời quá!               │ │
-│ 🔴 Fireship      │ │  └─────────────────────────────────┘  │ 💰$5 ★yuki: すごい！             │ │
-│ 💾 Offline       │ │ ▁▂▄▇█▅▂▁▂▃▂  04:12 / 21:05 ━━━●────── │   ↳ Thật tuyệt vời!              │ │
-│ ⬇ Downloads      │ │ [⏸][WID 4K][1080p][CC][🌐Sub][🎵][📡] │ [Type chat message...    ] [Send]│ │
-└──────────────────┴─────────────────────────────────────────┴──────────────────────────────────┘
+ ▶ StreamTube ▸ Home   / Search or paste YouTube URL...                      [: Cmd] [?]
+┌────────────────────────────────────────────────────────┬───────────────────────────────┐
+│ ▸ Rust Systems Programming 2024 [OFF]            18:42 │ ┌───────────────────────────┐ │
+│   Fireship • 420K views • 2 days ago • ▶ 35%           │ │   [Thumbnail Preview]     │ │
+│   Zero-CPU Ratatui Architectures                 24:10 │ │   (Kitty/Sixel/Sextant)   │ │
+│   No Boilerplate • 180K views • 1 week ago             │ └───────────────────────────┘ │
+│   Live Coding StreamTube-CLI [LIVE]            ● LIVE  │ Rust Systems Programming 2024 │
+│   HuynhBioPatch • 1.2K watching                        │ Fireship • 18:42 • 420K views │
+│                                                        │ ━━━━━━━━━───────────────────  │
+│                                                        │ Enter:Watch a:Audio m:Act d:Dl│
+└────────────────────────────────────────────────────────┴───────────────────────────────┘
+ ♪ ⏸ Rust Systems Programming — Fireship               [06:15/18:42] [Enter:Watch] [×]
+ 1-5:Home  /:Search  ::Cmd  m:Actions  ?:Help  q:Quit          [VIM] [🖼 Kitty] [Dark]
 ```
 
 ---
@@ -74,23 +80,21 @@
 
 | Key | Action |
 |---|---|
-| `/` or `Ctrl+L` | Focus Search bar (paste any YouTube URL to navigate directly) |
-| `Tab` / `Shift+Tab` | Cycle focus: Content → Sidebar → Search |
-| `Ctrl+Enter` / Middle Click | Open video/channel/playlist in a background tab (preserves order) |
-| `m` / Right Click | Open Context Menu (Play, Background tab, Incognito, Copy, Save Offline, Download) |
+| `:` or `Ctrl+P` | Open **Command Palette** (24 instant commands: `:home`, `:subs`, `:audio`, `:mode`, `:shazam`, `:cast`, `:theme`, ...) |
+| `1` – `5` | Jump directly to pages: `1` Home, `2` Subscriptions, `3` Library, `4` Downloads, `5` Settings |
+| `/` or `Ctrl+L` | Focus Search bar (paste any YouTube URL to open directly) |
+| `Ctrl+B` | Toggle Sidebar (hidden by default for full content width) |
+| `a` / `d` / `m` | On any video list item: `a` Audio-Only, `d` Download, `m` Keyboard Action Menu |
 | `Space` / `k` | Play / Pause |
-| `v` | Hot-switch display mode (`WID 4K` → `PiP` → `Inline Sextant 2×3` → `Audio`) |
+| `v` | Hot-switch display mode (`WID 4K` → `PiP` → `Inline Kitty HD / Sextant 2×3` → `Audio`) |
 | `T` | Toggle real-time bilingual subtitle translation |
-| `S` | Identify playing song with **Shazam v2** |
-| `K` | Open **LAN Cast** modal with Unicode QR code |
-| `Shift+I` | Toggle `Stats for nerds` overlay |
-| `u` | SponsorBlock `Unskip` last skipped segment |
+| `S` / `K` | Identify song with **Shazam v2** / Open **LAN Cast** QR modal |
+| `Shift+I` / `u` | Toggle `Stats for nerds` / SponsorBlock `Unskip` |
 | `e` / `N` | Cycle EQ preset / Toggle loudness normalization |
 | `F2` / `F3` / `F4` | Cycle Theme (Dark/Light/OLED) / 7 Accents / 16 Languages |
-| `g` / `Alt+L` | Open `🌐` Language & Quick Translate modal |
-| `?` / `F1` | Open full 51-shortcut Help modal |
+| `?` / `F1` | Open Terminal Shortcuts Help modal |
 
-All **51 shortcuts** are customizable via the live key recorder in **Settings → Shortcuts (51)**, where you can also toggle **Vim navigation (`j/k/h/l/g/G`)**.
+All terminal shortcuts are customizable via the live key recorder in **Settings → Shortcuts**, where you can also toggle **Vim navigation (`j/k/h/l/g/G`)**.
 
 ---
 
@@ -107,16 +111,23 @@ All **51 shortcuts** are customizable via the live key recorder in **Settings �
 - **Arch Linux (AUR)**: Build with `packaging/linux/aur/PKGBUILD` (`makepkg -si`)
 - **AppImage / Tarball**: Download `.AppImage` or `.tar.gz` from Releases (`libmpv` required for playback).
 
+#### X11 Tiling WMs (`i3` / `leftwm` / `bspwm` / `dwm`)
+- **Native `--wid` Embedding**: On X11, `StreamTube-CLI` attaches a child window to `$WINDOWID` (Alacritty, Kitty, XTerm, urxvt, st), so tiling WMs **never tile it** and it follows workspace switches automatically.
+- **Optional `PipWindow` Floating Rules** (when switching to PiP via `v`):
+  - **`i3`** (`~/.config/i3/config`): `for_window [title="^StreamTube PiP"] floating enable, sticky enable, border none`
+  - **`leftwm`** (`~/.config/leftwm/config.ron`): `window_rules: [ (window_title: "StreamTube PiP", spawn_floating: true) ]`
+  - **`bspwm`**: `bspc rule -a mpv state=floating sticky=on border=off`
+
 #### Wayland Support (`niri` / `Hyprland` / `Sway`)
 - **HD Inline Video inside Terminal Cells (Kitty Graphics SHM)**: On **Kitty**, **Ghostty**, or **WezTerm**, press `v` to select `Inline (Kitty HD)` for pixel-accurate `/dev/shm` video aligned to terminal cells without X11 `--wid`.
 - **4K60 GPU PiP on `niri`**: Automatically floats via `niri msg` when `NIRI_SOCKET` is set. For corner pinning without stealing terminal keyboard focus, add to `~/.config/niri/config.kdl`:
   ```kdl
   window-rule {
-      match title="^StreamTube PiP"
+      match app-id="^streamtube-pip$"
       open-floating true
       open-focused false
-      default-column-width { fixed 640; }
-      default-window-height { fixed 360; }
+      default-column-width { fixed 480; }
+      default-window-height { fixed 270; }
       default-floating-position x=24 y=48 relative-to="bottom-right"
   }
   ```

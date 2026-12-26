@@ -15,7 +15,8 @@
 //! auto-recovery, and independent per-tab playback with a 60-second background grace timer.
 use super::sextant::{BlockMode, CellGrid};
 use super::video_embed::{
-    EmbedSupport, EmbeddedSurface, detect_embed_support, try_pin_wayland_pip,
+    EmbedSupport, EmbeddedSurface, WAYLAND_PIP_APP_ID, capture_wayland_focused_window,
+    detect_embed_support, try_pin_wayland_pip,
 };
 use crate::core::api::music_id;
 use crate::core::api::services::{self, Segment};
@@ -1675,23 +1676,30 @@ impl PlayerSession {
                 )
             }
             RenderMode::PipWindow => {
+                let prev_focus = capture_wayland_focused_window();
                 let mpv_res = Mpv::new_native(
                     &[
                         ("vo", "gpu"),
                         ("hwdec", hwdec),
                         ("border", "no"),
                         ("ontop", "yes"),
+                        ("force-window", "immediate"),
+                        ("auto-window-resize", "no"),
+                        ("keepaspect-window", "no"),
                         ("autofit", "480x270"),
                         ("geometry", "100%-24:100%-48"),
+                        ("wayland-app-id", WAYLAND_PIP_APP_ID),
                         ("title", &title_str),
                         ("keep-open", "no"),
                         ("osc", "no"),
+                        ("input-default-bindings", "no"),
+                        ("input-vo-keyboard", "no"),
                         ("ytdl", "no"),
                     ],
                     emit_ev,
                 );
                 if mpv_res.is_ok() {
-                    try_pin_wayland_pip(&title_str);
+                    try_pin_wayland_pip(&title_str, prev_focus);
                 }
                 mpv_res
             }

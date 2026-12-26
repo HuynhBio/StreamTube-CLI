@@ -129,12 +129,24 @@ pub fn cell_rect_to_pixels(
     }
 }
 
+/// Dedicated Wayland `app_id` assigned to `libmpv` PiP windows so Wayland compositors
+/// (`niri`, `Hyprland`, `Sway`) can match reliably from frame 0 before the title updates.
+pub const WAYLAND_PIP_APP_ID: &str = "streamtube-pip";
+
 /// Parses `niri msg --json windows` output and returns the numeric window `id` matching
-/// `window_title` (or a `"StreamTube PiP"` prefix fallback).
+/// `WAYLAND_PIP_APP_ID` first, then exact `window_title`, then `"StreamTube PiP"` prefix.
 pub fn find_niri_window_id(windows_json: &str, window_title: &str) -> Option<u64> {
     let list: serde_json::Value = serde_json::from_str(windows_json).ok()?;
     let arr = list.as_array()?;
-    // 1. Exact title match
+    // 1. Exact Wayland app_id match (available immediately at window creation)
+    if let Some(id) = arr.iter().find_map(|w| {
+        (w.get("app_id").and_then(|a| a.as_str()) == Some(WAYLAND_PIP_APP_ID))
+            .then(|| w.get("id").and_then(|v| v.as_u64()))
+            .flatten()
+    }) {
+        return Some(id);
+    }
+    // 2. Exact title match
     if let Some(id) = arr.iter().find_map(|w| {
         (w.get("title").and_then(|t| t.as_str()) == Some(window_title))
             .then(|| w.get("id").and_then(|v| v.as_u64()))
@@ -142,7 +154,7 @@ pub fn find_niri_window_id(windows_json: &str, window_title: &str) -> Option<u64
     }) {
         return Some(id);
     }
-    // 2. Fallback: any StreamTube PiP window
+    // 3. Fallback: any StreamTube PiP window
     arr.iter().find_map(|w| {
         w.get("title")
             .and_then(|t| t.as_str())
@@ -151,8 +163,41 @@ pub fn find_niri_window_id(windows_json: &str, window_title: &str) -> Option<u64
     })
 }
 
-/// Attempts to pin/float a PiP window on Hyprland, Sway, or niri Wayland compositors.
-pub fn try_pin_wayland_pip(window_title: &str) {
+/// Parses `niri msg --json focused-window` and returns the focused window's numeric `id`.
+pub fn parse_niri_focused_window_id(json: &str) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    v.get("id").and_then(|id| id.as_u64())
+}
+
+/// Parses `niri msg --json focused-output` and returns `(logical_width, logical_height)`.
+pub fn parse_niri_output_size(json: &str) -> Option<(u32, u32)> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let logical = v.get("logical")?;
+    let w = logical.get("width").and_then(|x| x.as_u64())? as u32;
+    let h = logical.get("height").and_then(|y| y.as_u64())? as u32;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Captures the currently focused `niri` window ID (the user's terminal) right before
+/// creating a PiP window so keyboard focus can be restored automatically afterwards.
+pub fn capture_wayland_focused_window() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("NIRI_SOCKET").is_some()
+            && let Ok(out) = std::process::Command::new("niri")
+                .args(["msg", "--json", "focused-window"])
+                .output()
+            && out.status.success()
+        {
+            return parse_niri_focused_window_id(&String::from_utf8_lossy(&out.stdout));
+        }
+    }
+    None
+}
+
+/// Attempts to float, size, corner-position, and restore terminal focus for a PiP window
+/// on `niri`, `Hyprland`, or `Sway` Wayland compositors.
+pub fn try_pin_wayland_pip(window_title: &str, restore_focus_id: Option<u64>) {
     #[cfg(target_os = "linux")]
     {
         let title = window_title.to_string();
@@ -160,8 +205,11 @@ pub fn try_pin_wayland_pip(window_title: &str) {
             let _ = std::thread::Builder::new()
                 .name("niri-pip-pin".into())
                 .spawn(move || {
-                    for delay_ms in [250u64, 350, 500] {
-                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    const PIP_W: u32 = 480;
+                    const PIP_H: u32 = 270;
+                    // Poll up to ~6 seconds (40 × 150ms) so slow YouTube stream opens are always caught.
+                    for _ in 0..40 {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
                         let Ok(out) = std::process::Command::new("niri")
                             .args(["msg", "--json", "windows"])
                             .output()
@@ -178,11 +226,65 @@ pub fn try_pin_wayland_pip(window_title: &str) {
                                 .args(["msg", "action", "move-window-to-floating", "--id", &id_s])
                                 .output();
                             let _ = std::process::Command::new("niri")
-                                .args(["msg", "action", "set-window-width", "--id", &id_s, "480"])
+                                .args([
+                                    "msg",
+                                    "action",
+                                    "set-window-width",
+                                    "--id",
+                                    &id_s,
+                                    &PIP_W.to_string(),
+                                ])
                                 .output();
                             let _ = std::process::Command::new("niri")
-                                .args(["msg", "action", "set-window-height", "--id", &id_s, "270"])
+                                .args([
+                                    "msg",
+                                    "action",
+                                    "set-window-height",
+                                    "--id",
+                                    &id_s,
+                                    &PIP_H.to_string(),
+                                ])
                                 .output();
+
+                            // Position cleanly at the bottom-right corner of the active output.
+                            if let Ok(out_info) = std::process::Command::new("niri")
+                                .args(["msg", "--json", "focused-output"])
+                                .output()
+                                && out_info.status.success()
+                                && let Some((ow, oh)) =
+                                    parse_niri_output_size(&String::from_utf8_lossy(&out_info.stdout))
+                            {
+                                let x = ow.saturating_sub(PIP_W + 24);
+                                let y = oh.saturating_sub(PIP_H + 48);
+                                let _ = std::process::Command::new("niri")
+                                    .args([
+                                        "msg",
+                                        "action",
+                                        "move-floating-window",
+                                        "--id",
+                                        &id_s,
+                                        "-x",
+                                        &x.to_string(),
+                                        "-y",
+                                        &y.to_string(),
+                                    ])
+                                    .output();
+                            }
+
+                            // Immediately return keyboard focus to the host terminal!
+                            if let Some(term_id) = restore_focus_id
+                                && term_id != id
+                            {
+                                let _ = std::process::Command::new("niri")
+                                    .args([
+                                        "msg",
+                                        "action",
+                                        "focus-window",
+                                        "--id",
+                                        &term_id.to_string(),
+                                    ])
+                                    .output();
+                            }
                             return;
                         }
                     }
@@ -192,6 +294,9 @@ pub fn try_pin_wayland_pip(window_title: &str) {
                 .name("hypr-pip-pin".into())
                 .spawn(move || {
                     std::thread::sleep(std::time::Duration::from_millis(350));
+                    let _ = std::process::Command::new("hyprctl")
+                        .args(["dispatch", "pin", &format!("class:^{WAYLAND_PIP_APP_ID}$")])
+                        .output();
                     let _ = std::process::Command::new("hyprctl")
                         .args(["dispatch", "pin", &format!("title:^{title}$")])
                         .output();
@@ -203,6 +308,11 @@ pub fn try_pin_wayland_pip(window_title: &str) {
                     std::thread::sleep(std::time::Duration::from_millis(350));
                     let safe = title.replace('"', "");
                     let _ = std::process::Command::new("swaymsg")
+                        .arg(format!(
+                            "[app_id=\"{WAYLAND_PIP_APP_ID}\"] floating enable, sticky enable"
+                        ))
+                        .output();
+                    let _ = std::process::Command::new("swaymsg")
                         .arg(format!("[title=\"{safe}\"] floating enable, sticky enable"))
                         .output();
                 });
@@ -210,7 +320,7 @@ pub fn try_pin_wayland_pip(window_title: &str) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = window_title;
+        let _ = (window_title, restore_focus_id);
     }
 }
 
@@ -847,14 +957,22 @@ mod tests {
     fn finds_niri_pip_window_id_from_json() {
         let sample = r#"[
             {"id": 11, "title": "Alacritty", "app_id": "Alacritty"},
-            {"id": 42, "title": "StreamTube PiP — Rust 2024", "app_id": "mpv"}
+            {"id": 42, "title": "No file - mpv", "app_id": "streamtube-pip"}
         ]"#;
+        // Matches immediately by app_id even before mpv updates its window title!
         assert_eq!(
             find_niri_window_id(sample, "StreamTube PiP — Rust 2024"),
             Some(42)
         );
-        assert_eq!(find_niri_window_id(sample, "Other Title"), Some(42));
+        let by_title = r#"[{"id": 99, "title": "StreamTube PiP — Demo", "app_id": "mpv"}]"#;
+        assert_eq!(find_niri_window_id(by_title, "Other"), Some(99));
         assert_eq!(find_niri_window_id("[]", "StreamTube PiP"), None);
+
+        assert_eq!(parse_niri_focused_window_id(r#"{"id": 11, "app_id": "Alacritty"}"#), Some(11));
+        assert_eq!(
+            parse_niri_output_size(r#"{"name": "DP-1", "logical": {"width": 1920, "height": 1080}}"#),
+            Some((1920, 1080))
+        );
     }
 }
 

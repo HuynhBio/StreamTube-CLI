@@ -9,14 +9,16 @@
 ## Điểm Nổi Bật
 
 - **Mô hình Hai Chế Độ trong một tệp thực thi duy nhất (`stube` / `streamtube-cli`)**:
-  - Gõ `stube` để mở **Giao diện TUI toàn màn hình (`ratatui`)**: hỗ trợ đầy đủ bàn phím, **Chế độ phím Vim**, **thao tác chuột hoàn chỉnh** (cuộn, nhấp, chuột giữa mở tab ngầm đúng thứ tự, chuột phải mở menu ngữ cảnh), **Đa Tab kiểu trình duyệt**, ghim tab và **Tab Ẩn danh**.
+  - Gõ `stube` để mở **Giao diện TUI chuẩn Terminal (`ratatui`)**: tối giản, ưu tiên bàn phím (**Command Palette `:` / `Ctrl+P`**, phím chuyển trang nhanh `1`–`5`, **Chế độ phím Vim**), bố cục **Master–Detail + Preview Pane** hiển thị trọn tiêu đề video, **Header 1 dòng**, ẩn Sidebar mặc định để lấy 100% chiều ngang, và **thanh Now Playing 1 dòng** ở đáy không che nội dung.
   - Gõ `stube <lệnh>` để chạy tức thì ở chế độ **CLI / `--json`**, lý tưởng cho `jq`, `fzf`, script tự động hóa hoặc chạy qua SSH.
 - **4 Chế Độ Hiển Thị Video Chuyển Nóng Bằng 1 Phím (`[v]`)**:
-  1. **Chế độ A — Nhúng `libmpv --wid` Khớp Tọa Độ Ô Terminal (4K60 HDR ngay trong Alacritty)**:
-     - Trên **Windows**: cửa sổ GPU không viền với `WS_EX_NOACTIVATE` bám sát cửa sổ Alacritty, giữ 100% tiêu điểm phím cho TUI.
-     - Trên **Linux X11**: subwindow gắn trực tiếp vào `$WINDOWID`. Tự co giãn và thu gọn thành **Mini-player góc dưới-phải** khi cuộn đọc bình luận!
-  2. **Chế độ B — Cửa sổ nổi PiP Không Viền (tối ưu cho Wayland & đa màn hình)**: đồng bộ phím tắt 2 chiều tức thì + tự động ghim trên Hyprland / Sway.
-  3. **Chế độ C — Video & Ảnh Nội Tuyến Thuần Terminal**: tự động chọn **Kitty Graphics**, **Sixel**, hoặc bộ kết xuất **Unicode 13 Sextant (`2×3`) 24-bit TrueColor** (nét gấp 3 lần Half-block — tối ưu cho Alacritty & SSH!).
+  1. **Chế độ A — Nhúng `libmpv --wid` Khớp Tọa Độ Ô Terminal (4K60 HDR)**:
+     - Trên **Windows**: cửa sổ GPU không viền với `WS_EX_NOACTIVATE` chạy trên luồng Win32 message-pump riêng (không treo khi phóng to/thu nhỏ cửa sổ), giữ 100% tiêu điểm phím cho TUI.
+     - Trên **Linux X11 (`i3`, `leftwm`, `bspwm`, `dwm`, `awesomewm`, ...)**: tạo *child window* gắn trực tiếp vào `$WINDOWID` — không bị Tiling WM chia tile, tự ẩn/hiện theo workspace.
+  2. **Chế độ B — Cửa sổ nổi PiP Không Viền (tối ưu cho Wayland `niri` / `Hyprland` / `Sway` & đa màn hình)**: đồng bộ phím tắt 2 chiều tức thì + tự động float/ghim qua `niri msg` / `hyprctl` / `swaymsg`.
+  3. **Chế độ C — Video Nội Tuyến Thuần Terminal**:
+     - **Kitty Graphics Protocol HD (`/dev/shm` `t=s`)** trên **Kitty**, **Ghostty**, **WezTerm**: phát video pixel thật khớp 100% tọa độ ô terminal ngay cả trên Wayland thuần (`niri`, `Hyprland`, `Sway`) mà không cần `--wid`!
+     - Tự động fallback sang **Unicode 13 Sextant (`2×3`) 24-bit TrueColor** (nét gấp 3 lần Half-block — tối ưu cho Alacritty & SSH).
   4. **Chế độ D — Thuần Âm Thanh / Music Mode (`vid=no`)**: ~0% CPU hình ảnh, hiển thị ảnh bìa, phụ đề/lời dịch trực tiếp, EQ, chuẩn hóa âm lượng và nhận diện nhạc Shazam v2.
 - **Bảo Toàn 100% Ma Trận Tính Năng Của Bản Desktop**:
   - **Chặn quảng cáo**, **SponsorBlock** (tự bỏ qua, tắt tiếng, hỏi, Toast tương tác `Unskip` / `Upvote` / `Downvote`), **DeArrow**, **Return YouTube Dislike** và **Gắn nhãn Video AI**.
@@ -30,20 +32,22 @@
 
 ---
 
-## Minh Họa Giao Diện TUI
+## Minh Họa Giao Diện TUI (Terminal-Native)
 
 ```text
-┌─ [≡] [←][→][↻] StreamTube ── [🔍 Tìm kiếm hoặc dán link YouTube...      ] ── [🌐 VI][+][🕵][⚙] ─┐
-├─ [🏠 Trang chủ ×] [▶ Lập trình Rust - LIVE ×] [⚡ Shorts ×] [+] ────────────────────────────────┤
-│ 🏠 Trang chủ     │ ┌───────────────────────────────────────┬──────────────────────────────────┐ │
-│ ⚡ Shorts        │ │       ▶ [WID 4K / Inline 2×3]         │ 💬Chat │ 💬(1.2K) │ Q(12) │ 🎵(2)│ │
-│ 📺 Kênh đăng ký  │ │  ┌─────────────────────────────────┐  │ [Top chat] [All chat] [🌐 ON]    │ │
-│ 👤 Bạn           │ │  │ Zero-cost abstractions          │  │ 🔧alex: Great stream!            │ │
-│ ── Kênh ghim ──  │ │  │ Trừu tượng không chi phí        │  │   ↳ Tuyệt vời quá!               │ │
-│ 🔴 Fireship      │ │  └─────────────────────────────────┘  │ 💰$5 ★yuki: すごい！             │ │
-│ 💾 Video offline │ │ ▁▂▄▇█▅▂▁▂▃▂  04:12 / 21:05 ━━━●────── │   ↳ Thật tuyệt vời!              │ │
-│ ⬇ Tải xuống      │ │ [⏸][WID 4K][1080p][CC][🌐Sub][🎵][📡] │ [Nhập tin nhắn chat...   ] [Gửi] │ │
-└──────────────────┴─────────────────────────────────────────┴──────────────────────────────────┘
+ ▶ StreamTube ▸ Trang chủ   / Tìm kiếm hoặc dán link YouTube...              [: Cmd] [?]
+┌────────────────────────────────────────────────────────┬───────────────────────────────┐
+│ ▸ Lập trình Rust Systems 2024 [OFF]              18:42 │ ┌───────────────────────────┐ │
+│   Fireship • 420K lượt xem • 2 ngày trước • ▶ 35%      │ │   [Thumbnail Preview]     │ │
+│   Xây dựng TUI không tốn CPU với Ratatui         24:10 │ │   (Kitty/Sixel/Sextant)   │ │
+│   No Boilerplate • 180K lượt xem • 1 tuần trước        │ └───────────────────────────┘ │
+│   Live Coding StreamTube-CLI [LIVE]            ● LIVE  │ Lập trình Rust Systems 2024   │
+│   HuynhBioPatch • 1.2K đang xem                        │ Fireship • 18:42 • 420K views │
+│                                                        │ ━━━━━━━━━───────────────────  │
+│                                                        │ Enter:Xem a:Nhạc m:Menu d:Tải │
+└────────────────────────────────────────────────────────┴───────────────────────────────┘
+ ♪ ⏸ Lập trình Rust Systems — Fireship                 [06:15/18:42] [Enter:Watch] [×]
+ 1-5:Trang  /:Tìm  ::Cmd  m:Menu  ?:Phím tắt  q:Thoát          [VIM] [🖼 Kitty] [Dark]
 ```
 
 ---
@@ -76,23 +80,21 @@
 
 | Phím | Chức năng |
 |---|---|
-| `/` hoặc `Ctrl+L` | Đưa con trỏ vào ô Tìm kiếm (dán link YouTube để mở thẳng) |
-| `Tab` / `Shift+Tab` | Chuyển vùng chọn: Nội dung → Thanh bên → Tìm kiếm |
-| `Ctrl+Enter` / Chuột giữa | Mở video/kênh/danh sách phát trong tab ngầm (giữ đúng thứ tự) |
-| `m` / Chuột phải | Mở Menu ngữ cảnh (Phát, Tab ngầm, Ẩn danh, Chép link, Lưu Offline, Tải xuống) |
+| `:` hoặc `Ctrl+P` | Mở **Command Palette** (chạy nhanh 24 lệnh: `:home`, `:subs`, `:audio`, `:mode`, `:shazam`, `:cast`, `:theme`, ...) |
+| `1` – `5` | Chuyển trang tức thì: `1` Trang chủ, `2` Kênh đăng ký, `3` Thư viện, `4` Tải xuống, `5` Cài đặt |
+| `/` hoặc `Ctrl+L` | Tìm kiếm (hoặc dán link YouTube bất kỳ để mở thẳng) |
+| `Ctrl+B` | Bật/tắt thanh bên (Sidebar ẩn mặc định để tối ưu diện tích) |
+| `a` / `d` / `m` | Trên danh sách video: `a` Nghe thuần âm thanh, `d` Tải xuống, `m` Mở Action Menu |
 | `Space` / `k` | Phát / Tạm dừng |
-| `v` | Chuyển nóng 4 chế độ video (`WID 4K` → `PiP` → `Inline Sextant 2×3` → `Audio`) |
+| `v` | Chuyển nóng 4 chế độ video (`WID 4K` → `PiP` → `Inline Kitty HD / Sextant 2×3` → `Audio`) |
 | `T` | Bật/tắt dịch phụ đề song ngữ thời gian thực |
-| `S` | Nhận diện bài hát đang phát bằng **Shazam v2** |
-| `K` | Mở hộp thoại **LAN Cast** kèm mã QR Unicode |
-| `Shift+I` | Bật/tắt bảng thông số `Stats for nerds` |
-| `u` | SponsorBlock `Unskip` (quay lại đoạn vừa bỏ qua) |
+| `S` / `K` | Nhận diện nhạc **Shazam v2** / Mở hộp thoại **LAN Cast** kèm mã QR |
+| `Shift+I` / `u` | Bật/tắt `Stats for nerds` / SponsorBlock `Unskip` |
 | `e` / `N` | Chuyển chế độ EQ / Bật tắt chuẩn hóa âm lượng |
 | `F2` / `F3` / `F4` | Đổi Chủ đề (Tối/Sáng/OLED) / 7 Màu nhấn / 16 Ngôn ngữ |
-| `g` / `Alt+L` | Mở bảng Ngôn ngữ & Dịch nhanh `🌐` |
-| `?` / `F1` | Xem toàn bộ 51 phím tắt |
+| `?` / `F1` | Xem danh sách phím tắt Terminal |
 
-Toàn bộ **51 phím tắt** đều có thể ghi lại trực tiếp trong **Cài đặt → Shortcuts (51)** cùng tùy chọn bật **Chế độ phím Vim (`j/k/h/l/g/G`)**.
+Các phím tắt đều có thể tùy chỉnh trong **Cài đặt → Shortcuts** cùng tùy chọn bật **Chế độ phím Vim (`j/k/h/l/g/G`)**.
 
 ---
 
@@ -109,16 +111,23 @@ Toàn bộ **51 phím tắt** đều có thể ghi lại trực tiếp trong **C
 - **Arch Linux (AUR)**: Dùng `packaging/linux/aur/PKGBUILD` (`makepkg -si`)
 - **AppImage / Tarball**: Tải `.AppImage` hoặc `.tar.gz` tại Releases (cần cài sẵn `libmpv`).
 
+#### Hỗ trợ X11 Tiling WM (`i3` / `leftwm` / `bspwm` / `dwm`)
+- **Nhúng `--wid` Native**: Trên X11, `StreamTube-CLI` tạo *child window* gắn vào `$WINDOWID` (Alacritty, Kitty, XTerm, urxvt, st) nên **không bị Tiling WM chia tile** và tự ẩn/hiện theo workspace.
+- **Tùy chọn rule cho `PipWindow`** (khi nhấn `v` chuyển sang PiP):
+  - **`i3`** (`~/.config/i3/config`): `for_window [title="^StreamTube PiP"] floating enable, sticky enable, border none`
+  - **`leftwm`** (`~/.config/leftwm/config.ron`): `window_rules: [ (window_title: "StreamTube PiP", spawn_floating: true) ]`
+  - **`bspwm`**: `bspc rule -a mpv state=floating sticky=on border=off`
+
 #### Hỗ trợ Wayland (`niri` / `Hyprland` / `Sway`)
 - **Video nhúng HD trong ô Terminal (Kitty Graphics SHM)**: Trên **Kitty**, **Ghostty**, **WezTerm**, nhấn `v` chọn chế độ `Inline (Kitty HD)` để phát video pixel thật qua `/dev/shm` khớp 100% tọa độ ô terminal mà không cần X11 `--wid`.
 - **Cửa sổ nổi PiP 4K60 trên `niri`**: Tự động gọi `niri msg` khi có `NIRI_SOCKET`. Để ghim góc cố định và không cướp focus bàn phím, thêm vào `~/.config/niri/config.kdl`:
   ```kdl
   window-rule {
-      match title="^StreamTube PiP"
+      match app-id="^streamtube-pip$"
       open-floating true
       open-focused false
-      default-column-width { fixed 640; }
-      default-window-height { fixed 360; }
+      default-column-width { fixed 480; }
+      default-window-height { fixed 270; }
       default-floating-position x=24 y=48 relative-to="bottom-right"
   }
   ```
