@@ -689,7 +689,12 @@ mod linux_impl {
                 self.set_visible(false);
                 return;
             }
-            let Ok(reply) = self.conn.get_geometry(self.parent).and_then(|c| c.reply()) else {
+            let Some(reply) = self
+                .conn
+                .get_geometry(self.parent)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
                 return;
             };
             let px = cell_rect_to_pixels(
@@ -712,7 +717,12 @@ mod linux_impl {
         }
 
         pub(super) fn track_owner_position(&mut self, cell: Rect, term_cols: u16, term_rows: u16) {
-            let Ok(reply) = self.conn.get_geometry(self.parent).and_then(|c| c.reply()) else {
+            let Some(reply) = self
+                .conn
+                .get_geometry(self.parent)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            else {
                 return;
             };
             let px = cell_rect_to_pixels(
