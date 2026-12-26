@@ -395,9 +395,9 @@ pub fn render_watch_page(
         let meta_area = left_chunks[3];
 
         // ── Video Viewport ──
-        let mode_badge = if sess.active_mode == RenderMode::InlineTerminal
-            && images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty
-        {
+        let is_kitty_inline = sess.active_mode == RenderMode::InlineTerminal
+            && images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty;
+        let mode_badge = if is_kitty_inline {
             "Inline (Kitty HD)"
         } else {
             sess.active_mode.label()
@@ -409,7 +409,11 @@ pub fn render_watch_page(
             ))
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
-            .style(Style::default().bg(Color::Rgb(0, 0, 0)));
+            .style(if is_kitty_inline {
+                Style::default().bg(Color::Reset)
+            } else {
+                Style::default().bg(Color::Rgb(0, 0, 0))
+            });
         let inner = vid_block.inner(video_area);
         frame.render_widget(vid_block, video_area);
 
@@ -434,17 +438,38 @@ pub fn render_watch_page(
                     );
                 }
                 RenderMode::InlineTerminal => {
-                    if images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty {
+                    if is_kitty_inline {
+                        let sub_lines = sess.bilingual_subtitle_lines();
+                        let sub_h = if sub_lines.is_empty() || inner.height < 6 {
+                            0
+                        } else {
+                            (sub_lines.len() as u16).min(2)
+                        };
+                        let vid_rect = Rect::new(
+                            inner.x,
+                            inner.y,
+                            inner.width,
+                            inner.height.saturating_sub(sub_h).max(2),
+                        );
                         let (cw, ch) = images.font_size();
-                        sess.update_inline_frame_kitty(inner.width, inner.height, cw, ch);
-                        embed_rect = Some(inner);
+                        sess.update_inline_frame_kitty(vid_rect.width, vid_rect.height, cw, ch);
+                        embed_rect = Some(vid_rect);
                         if sess.latest_kitty_frame.is_none() {
                             let thumb = sess
                                 .video
                                 .as_ref()
                                 .map(|v| v.thumbnail.clone())
                                 .unwrap_or_default();
-                            images.render_url(&thumb, frame, inner, Style::default().bg(Color::Rgb(0, 0, 0)));
+                            images.render_url(&thumb, frame, vid_rect, Style::default().bg(Color::Rgb(0, 0, 0)));
+                        }
+                        if sub_h > 0 {
+                            let sub_rect = Rect::new(
+                                inner.x,
+                                vid_rect.y + vid_rect.height,
+                                inner.width,
+                                sub_h,
+                            );
+                            render_bilingual_subtitle_overlay(frame, sub_rect, sess, theme);
                         }
                     } else {
                         sess.update_inline_frame(inner.width, inner.height, block_mode);
@@ -458,9 +483,9 @@ pub fn render_watch_page(
                                 .unwrap_or_default();
                             images.render_url(&thumb, frame, inner, Style::default().bg(Color::Rgb(0, 0, 0)));
                         }
+                        // Centered bilingual subtitle overlay box at bottom of inline viewport
+                        render_bilingual_subtitle_overlay(frame, inner, sess, theme);
                     }
-                    // Centered bilingual subtitle overlay box at bottom of inline viewport
-                    render_bilingual_subtitle_overlay(frame, inner, sess, theme);
                 }
                 RenderMode::PipWindow => {
                     embed_rect = Some(inner);
@@ -523,7 +548,7 @@ pub fn render_watch_page(
         render_heatmap_and_seekbar(frame, seek_area, sess, theme, hits);
 
         // ── Controls Strip ──
-        render_controls_strip(frame, ctrl_area, sess, theme, hits);
+        render_controls_strip(frame, ctrl_area, sess, mode_badge, theme, hits);
 
         // ── Compact Title / Channel / Scroll-to-details Strip ──
         render_compact_meta(frame, meta_area, sess, theme, hits);
@@ -874,6 +899,7 @@ fn render_controls_strip(
     frame: &mut Frame<'_>,
     area: Rect,
     sess: &PlayerSession,
+    mode_label: &str,
     theme: &Theme,
     hits: &mut HitMap,
 ) {
@@ -889,7 +915,7 @@ fn render_controls_strip(
     };
     let mut parts: Vec<String> = vec![
         play_glyph.to_string(),
-        sess.active_mode.label().to_string(),
+        mode_label.to_string(),
         format!("{}p", sess.quality),
         format!("{:.2}x", sess.speed),
         vol_lbl,

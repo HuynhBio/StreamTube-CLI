@@ -40,8 +40,7 @@ pub fn format_delete_sequence(image_id: u32) -> String {
 }
 
 /// Formats a Kitty Graphics Protocol POSIX shared-memory (`t=s`) transmit+display sequence
-/// positioned at 1-based terminal coordinates `(rect.x + 1, rect.y + 1)` with `z=-1` so
-/// TUI overlays (subtitles, badges, stats) remain visible above the video frame.
+/// positioned at 1-based terminal coordinates `(rect.x + 1, rect.y + 1)`.
 pub fn format_shm_sequence(
     shm_name: &str,
     pixel_w: u32,
@@ -53,7 +52,7 @@ pub fn format_shm_sequence(
     let row = rect.y.saturating_add(1);
     let col = rect.x.saturating_add(1);
     format!(
-        "\x1b7\x1b[{row};{col}H\x1b_Ga=T,f=24,t=s,s={pixel_w},v={pixel_h},c={},r={},i={image_id},q=2,C=1,z=-1;{b64_name}\x1b\\\x1b8",
+        "\x1b7\x1b[{row};{col}H\x1b_Ga=T,f=24,t=s,s={pixel_w},v={pixel_h},c={},r={},i={image_id},q=2,C=1;{b64_name}\x1b\\\x1b8",
         rect.width, rect.height
     )
 }
@@ -85,7 +84,7 @@ pub fn format_direct_sequence(
         let chunk_str = std::str::from_utf8(chunk).unwrap_or("");
         if idx == 0 {
             out.push_str(&format!(
-                "\x1b_Ga=T,f=24,t=d,s={pixel_w},v={pixel_h},c={},r={},i={image_id},q=2,C=1,z=-1,m={more};{chunk_str}\x1b\\",
+                "\x1b_Ga=T,f=24,t=d,s={pixel_w},v={pixel_h},c={},r={},i={image_id},q=2,C=1,m={more};{chunk_str}\x1b\\",
                 rect.width, rect.height
             ));
         } else {
@@ -161,7 +160,15 @@ impl KittyVideoPresenter {
     fn build_transmit_sequence(&self, pixel_w: u32, pixel_h: u32, rect: Rect) -> String {
         #[cfg(target_os = "linux")]
         {
-            if let Some(shm_name) = write_linux_shm(&self.rgb_scratch) {
+            // WezTerm / SSH / tmux prefer direct chunked `t=d`; Kitty & Ghostty support zero-copy `/dev/shm` `t=s`.
+            let use_shm = std::env::var_os("SSH_CONNECTION").is_none()
+                && std::env::var_os("TMUX").is_none()
+                && std::env::var_os("WEZTERM_EXECUTABLE").is_none()
+                && std::env::var_os("WEZTERM_PANE").is_none()
+                && !std::env::var("TERM_PROGRAM")
+                    .unwrap_or_default()
+                    .eq_ignore_ascii_case("wezterm");
+            if use_shm && let Some(shm_name) = write_linux_shm(&self.rgb_scratch) {
                 return format_shm_sequence(
                     &shm_name,
                     pixel_w,
@@ -216,11 +223,11 @@ mod tests {
     fn formats_shm_direct_and_delete_kitty_sequences() {
         let rect = Rect::new(4, 2, 80, 24);
         let shm = format_shm_sequence("/stube-vid-1-1", 640, 360, rect, KITTY_VIDEO_IMAGE_ID);
-        assert!(shm.starts_with("\x1b7\x1b[3;5H\x1b_Ga=T,f=24,t=s,s=640,v=360,c=80,r=24,i=9001,q=2,C=1,z=-1;"));
+        assert!(shm.starts_with("\x1b7\x1b[3;5H\x1b_Ga=T,f=24,t=s,s=640,v=360,c=80,r=24,i=9001,q=2,C=1;"));
         assert!(shm.ends_with("\x1b\\\x1b8"));
 
         let direct = format_direct_sequence(&[255, 0, 128, 10, 20, 30], 2, 1, rect, KITTY_VIDEO_IMAGE_ID);
-        assert!(direct.contains("t=d,s=2,v=1,c=80,r=24,i=9001,q=2,C=1,z=-1,m=0;"));
+        assert!(direct.contains("t=d,s=2,v=1,c=80,r=24,i=9001,q=2,C=1,m=0;"));
         assert!(direct.ends_with("\x1b\\\x1b8"));
 
         let del = format_delete_sequence(KITTY_VIDEO_IMAGE_ID);

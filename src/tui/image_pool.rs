@@ -131,13 +131,17 @@ pub fn detect_protocol_from_env() -> ImageProtocol {
         return ImageProtocol::Sextant;
     }
 
-    // Kitty Graphics Protocol terminals.
+    // Kitty Graphics Protocol terminals (Kitty, Ghostty, WezTerm).
     if std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var_os("KITTY_PID").is_some()
         || term.contains("kitty")
+        || term_program == "kitty"
         || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+        || std::env::var_os("WEZTERM_PANE").is_some()
         || term_program == "wezterm"
         || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
         || term.contains("ghostty")
+        || term_program == "ghostty"
     {
         return ImageProtocol::Kitty;
     }
@@ -196,7 +200,13 @@ pub fn probe_terminal_picker() -> (ImageProtocol, Picker) {
 
     // Query live terminal capabilities (font size + Kitty/Sixel/iTerm2 support).
     match Picker::from_query_stdio() {
-        Ok(picker) => {
+        Ok(mut picker) => {
+            // Never downgrade a known Kitty Graphics terminal (Kitty/Ghostty/WezTerm)
+            // to Sixel/iTerm2/Halfblocks if DA1 reports Sixel before Kitty!
+            if env_proto == ImageProtocol::Kitty {
+                apply_picker_protocol(&mut picker, ImageProtocol::Kitty);
+                return (ImageProtocol::Kitty, picker);
+            }
             let detected = match picker.protocol_type() {
                 ProtocolType::Kitty => ImageProtocol::Kitty,
                 ProtocolType::Sixel => ImageProtocol::Sixel,

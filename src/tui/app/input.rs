@@ -958,6 +958,17 @@ impl TuiApp {
             PaletteCommand::Settings => self.navigate(Route::Settings),
             PaletteCommand::PlayPause => self.handle_watch_action(WatchAction::TogglePause),
             PaletteCommand::AudioOnly => self.handle_shortcut(Action::AudioOnly),
+            PaletteCommand::KittyMode => {
+                self.set_image_protocol(ImageProtocol::Kitty);
+                if let Some(s) = self.players.active_session_mut() {
+                    s.set_render_mode(RenderMode::InlineTerminal, spawn_net);
+                }
+                self.push_toast(
+                    "Mode: Inline (Kitty HD)".to_string(),
+                    Vec::new(),
+                    Duration::from_secs(2),
+                );
+            }
             PaletteCommand::CycleRenderMode => {
                 self.handle_watch_action(WatchAction::CycleRenderMode)
             }

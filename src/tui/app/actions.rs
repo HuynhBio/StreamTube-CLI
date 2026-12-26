@@ -33,10 +33,16 @@ impl TuiApp {
                 }
             }
             WatchAction::CycleRenderMode => {
+                let is_kitty = self.images.protocol() == ImageProtocol::Kitty;
                 if let Some(s) = self.players.active_session_mut() {
                     let mode = s.cycle_render_mode(spawn_net);
+                    let lbl = if mode == RenderMode::InlineTerminal && is_kitty {
+                        "Inline (Kitty HD)"
+                    } else {
+                        mode.label()
+                    };
                     self.push_toast(
-                        format!("{}: {}", t("Display mode"), mode.label()),
+                        format!("{}: {lbl}", t("Display mode")),
                         Vec::new(),
                         Duration::from_secs(2),
                     );
