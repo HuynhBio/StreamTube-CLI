@@ -316,6 +316,12 @@ impl ImagePool {
         self.protocol
     }
 
+    /// Returns the probed `(cell_pixel_width, cell_pixel_height)` of the terminal font.
+    pub fn font_size(&self) -> (u16, u16) {
+        let (w, h) = self.picker.font_size();
+        (w.max(4), h.max(8))
+    }
+
     /// Switches the active image rendering protocol at runtime (clearing cached render outputs
     /// while keeping decoded source images in RAM).
     pub fn set_protocol(&mut self, protocol: ImageProtocol) {

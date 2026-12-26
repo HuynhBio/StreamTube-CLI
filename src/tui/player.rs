@@ -13,10 +13,11 @@
 //! remove watched), A-B repeat, video rotation, aspect/crop, EQ + static loudness normalization,
 //! Stats for Nerds, interactive SponsorBlock (`Unskip`/`Upvote`/`Downvote`), network/audio-device
 //! auto-recovery, and independent per-tab playback with a 60-second background grace timer.
+use super::image_pool::{ImageProtocol, detect_protocol_from_env};
 use super::sextant::{BlockMode, CellGrid};
 use super::video_embed::{
-    EmbedSupport, EmbeddedSurface, WAYLAND_PIP_APP_ID, capture_wayland_focused_window,
-    detect_embed_support, try_pin_wayland_pip,
+    EmbedSupport, EmbeddedSurface, NiriViewportSync, WAYLAND_PIP_APP_ID,
+    capture_wayland_focused_window, detect_embed_support, try_pin_wayland_pip,
 };
 use crate::core::api::music_id;
 use crate::core::api::services::{self, Segment};
@@ -97,6 +98,26 @@ impl RenderMode {
                 }
             }
             other => other,
+        }
+    }
+
+    /// Protocol-aware `Auto` resolution: on Wayland terminals with Kitty Graphics Protocol
+    /// (Kitty, Ghostty, WezTerm), prefers `InlineTerminal` (Kitty HD `/dev/shm` video inside
+    /// the terminal viewport) instead of a separate floating PiP window.
+    pub fn resolve_with_protocol(
+        self,
+        support: EmbedSupport,
+        proto: ImageProtocol,
+        audio_only_setting: bool,
+    ) -> Self {
+        match self {
+            Self::Auto if !audio_only_setting
+                && support == EmbedSupport::WaylandPipOnly
+                && proto == ImageProtocol::Kitty =>
+            {
+                Self::InlineTerminal
+            }
+            _ => self.resolve(support, audio_only_setting),
         }
     }
 
@@ -213,6 +234,7 @@ pub struct PlayerSession {
     last_inline_size: (u16, u16),
     last_inline_serial: u64,
     embed: Option<EmbeddedSurface>,
+    niri_sync: Option<NiriViewportSync>,
     // Live mpv handle
     mpv: Option<Arc<Mpv>>,
     // Recovery & background grace tracking
@@ -270,7 +292,11 @@ impl PlayerSession {
     pub fn new(tab_id: u64, incognito_tab: bool) -> Self {
         let s = store::settings_snapshot();
         let support = detect_embed_support();
-        let active_mode = RenderMode::Auto.resolve(support, s.audio_only);
+        let active_mode = RenderMode::Auto.resolve_with_protocol(
+            support,
+            detect_protocol_from_env(),
+            s.audio_only,
+        );
         let (async_tx, async_rx) = unbounded();
         Self {
             player_id: NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed),
@@ -337,6 +363,7 @@ impl PlayerSession {
             last_inline_size: (0, 0),
             last_inline_serial: 0,
             embed: None,
+            niri_sync: None,
             mpv: None,
             load_serial: 0,
             recover_attempts: 0,
@@ -660,7 +687,7 @@ impl PlayerSession {
     /// Hot-switches to `mode`, preserving exact playback timestamp and settings.
     pub fn set_render_mode(&mut self, mode: RenderMode, spawn_network: bool) {
         let support = detect_embed_support();
-        let resolved = mode.resolve(support, false);
+        let resolved = mode.resolve_with_protocol(support, detect_protocol_from_env(), false);
         self.mode = mode;
         if self.active_mode == resolved {
             return;
@@ -697,8 +724,20 @@ impl PlayerSession {
         self.active_mode
     }
 
-    /// Synchronizes the native `--wid` overlay rectangle with the TUI layout (full player or mini-player).
+    /// Synchronizes the native `--wid` overlay (Windows/X11) or `niri` floating viewport overlay
+    /// with the exact TUI video rectangle.
     pub fn sync_embed_bounds(&mut self, rect: Option<Rect>, term_cols: u16, term_rows: u16) {
+        if self.active_mode == RenderMode::PipWindow {
+            if let Some(niri) = &mut self.niri_sync {
+                let target = if self.is_foreground && self.mpv.is_some() {
+                    rect
+                } else {
+                    None
+                };
+                niri.sync_bounds(target, term_cols, term_rows);
+            }
+            return;
+        }
         if self.active_mode != RenderMode::EmbeddedWid {
             if let Some(embed) = &mut self.embed {
                 embed.set_visible(false);
@@ -716,16 +755,17 @@ impl PlayerSession {
     }
 
     /// Updates the cached HD BGRA frame for Kitty Graphics Protocol (`t=s` SHM / `t=d`) inline playback.
-    /// Requests crisp pixel resolution (`cols * 10 × rows * 20`, up to `960×540`) from `libmpv`.
-    pub fn update_inline_frame_kitty(&mut self, cols: u16, rows: u16) {
+    /// Requests exact 1:1 terminal cell pixel resolution (`cols * cell_w × rows * cell_h`, up to `1280×720`)
+    /// so `libmpv` letterboxes cleanly with zero aspect-ratio distortion.
+    pub fn update_inline_frame_kitty(&mut self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) {
         if self.active_mode != RenderMode::InlineTerminal || cols < 4 || rows < 2 {
             return;
         }
         let Some(mpv) = &self.mpv else {
             return;
         };
-        let target_w = ((cols as u32) * 10).clamp(160, 960);
-        let target_h = ((rows as u32) * 20).clamp(90, 540);
+        let target_w = ((cols as u32) * (cell_w.max(4) as u32)).clamp(160, 1280);
+        let target_h = ((rows as u32) * (cell_h.max(8) as u32)).clamp(90, 720);
         if self.last_inline_size != (cols, rows) {
             mpv.set_render_size(target_w, target_h);
             self.last_inline_size = (cols, rows);
@@ -1699,7 +1739,11 @@ impl PlayerSession {
                     emit_ev,
                 );
                 if mpv_res.is_ok() {
-                    try_pin_wayland_pip(&title_str, prev_focus);
+                    if let Some(sync) = NiriViewportSync::start(&title_str, prev_focus) {
+                        self.niri_sync = Some(sync);
+                    } else {
+                        try_pin_wayland_pip(&title_str, prev_focus);
+                    }
                 }
                 mpv_res
             }
@@ -2116,6 +2160,8 @@ impl PlayerSession {
         }
         self.mpv = None;
         self.embed = None;
+        self.niri_sync = None;
+        self.latest_kitty_frame = None;
         idle_inhibit::release();
     }
 }
@@ -2415,6 +2461,23 @@ mod tests {
         assert_eq!(
             RenderMode::Auto.resolve(EmbedSupport::WindowsHwnd, true),
             RenderMode::AudioOnly
+        );
+        // On Wayland + Kitty/Ghostty/WezTerm, Auto prefers InlineTerminal (Kitty HD SHM).
+        assert_eq!(
+            RenderMode::Auto.resolve_with_protocol(
+                EmbedSupport::WaylandPipOnly,
+                ImageProtocol::Kitty,
+                false
+            ),
+            RenderMode::InlineTerminal
+        );
+        assert_eq!(
+            RenderMode::Auto.resolve_with_protocol(
+                EmbedSupport::WaylandPipOnly,
+                ImageProtocol::Sextant,
+                false
+            ),
+            RenderMode::PipWindow
         );
     }
 

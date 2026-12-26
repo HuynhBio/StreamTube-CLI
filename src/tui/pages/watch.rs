@@ -435,7 +435,8 @@ pub fn render_watch_page(
                 }
                 RenderMode::InlineTerminal => {
                     if images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty {
-                        sess.update_inline_frame_kitty(inner.width, inner.height);
+                        let (cw, ch) = images.font_size();
+                        sess.update_inline_frame_kitty(inner.width, inner.height, cw, ch);
                         embed_rect = Some(inner);
                         if sess.latest_kitty_frame.is_none() {
                             let thumb = sess
@@ -462,6 +463,7 @@ pub fn render_watch_page(
                     render_bilingual_subtitle_overlay(frame, inner, sess, theme);
                 }
                 RenderMode::PipWindow => {
+                    embed_rect = Some(inner);
                     let thumb = sess
                         .video
                         .as_ref()
