@@ -1,0 +1,32 @@
+PackageIdentifier: HuynhBioPatch.StreamTubeCLI
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: HuynhBioPatch
+PackageName: StreamTube-CLI
+License: GPL-3.0
+ShortDescription: Full-featured YouTube TUI & CLI client in Rust (stube)
+Description: >
+  StreamTube-CLI (stube) brings 100% of Stream-Tube-Desktop's YouTube engine to the terminal
+  with Alacritty 4K60 native wid embedding, Wayland PiP, Unicode Sextant 2x3 rendering,
+  SponsorBlock, real-time bilingual subtitle translation, Live Chat, Shorts, Shazam v2, and Offline Library.
+Tags:
+  - youtube
+  - tui
+  - cli
+  - mpv
+  - rust
+  - sponsorblock
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: stube.exe
+        PortableCommandAlias: stube
+      - RelativeFilePath: streamtube-cli.exe
+        PortableCommandAlias: streamtube-cli
+    InstallerUrl: https://github.com/HuynhBioPatch/StreamTube-CLI/releases/download/v0.1.0/streamtube-cli-0.1.0-windows-x86_64-portable.zip
+    InstallerSha256: REPLACE_WITH_RELEASE_SHA256
+ManifestType: singleton
+ManifestVersion: 1.6.0
+

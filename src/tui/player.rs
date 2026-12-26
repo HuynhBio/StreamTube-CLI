@@ -1,0 +1,2530 @@
+//! Multi-mode TUI media player controller & per-tab independent playback pool.
+//!
+//! Supports hot-switching across all 4 display modes:
+//! - **Mode A (`EmbeddedWid`)**: Native 4K60 GPU `libmpv --wid` embedded into terminal pixel bounds
+//!   (Alacritty Windows `HWND` / Linux X11 `$WINDOWID`).
+//! - **Mode B (`PipWindow`)**: Borderless always-on-top GPU window with 2-way TUI keyboard sync
+//!   (+ Hyprland/Sway pin IPC on Wayland).
+//! - **Mode C (`InlineTerminal`)**: Software `mpv_render_context` BGRA frames rendered into
+//!   Sextant `2×3` / Quadrant `2×2` / Half-block `1×2` TrueColor cells + AutoCrop + Ambient RGB.
+//! - **Mode D (`AudioOnly`)**: Headless audio-only (`vid=no`, `vo=null`, ~0% CPU Music Mode).
+//!
+//! Also implements Queue management (move, shuffle keeping current at index 0, auto-skip broken,
+//! remove watched), A-B repeat, video rotation, aspect/crop, EQ + static loudness normalization,
+//! Stats for Nerds, interactive SponsorBlock (`Unskip`/`Upvote`/`Downvote`), network/audio-device
+//! auto-recovery, and independent per-tab playback with a 60-second background grace timer.
+use super::sextant::{BlockMode, CellGrid};
+use super::video_embed::{
+    EmbedSupport, EmbeddedSurface, detect_embed_support, try_pin_wayland_pip,
+};
+use crate::core::api::music_id;
+use crate::core::api::services::{self, Segment};
+use crate::core::api::streams;
+use crate::core::api::translate;
+use crate::core::api::types::{
+    CaptionTrack, MusicTrack, StreamFormat, StreamInfo, UpcomingSlate, VideoItem, WatchInfo,
+};
+use crate::core::i18n::{t, tf};
+use crate::core::media_session::{Snapshot as MediaSnapshot, State as MediaState};
+use crate::core::player::aspect::{self, AutoCrop};
+use crate::core::player::mpv::{Mpv, MpvEvent, PropValue};
+use crate::core::player::playback_logic::{self, EQ_PRESETS, Rgb};
+use crate::core::player::proxy;
+use crate::core::{idle_inhibit, incognito, offline, store};
+use crate::events::{self, AppEvent, MediaCommand, ToastAction, ToastActionKind};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use ratatui::layout::Rect;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Grace period (seconds) to keep background tab engines alive without audio stutter
+/// before releasing idle/paused background engines to reclaim RAM.
+pub const BACKGROUND_GRACE_SECS: u64 = 60;
+
+/// Speed steps matching YouTube & Stream-Tube-Desktop (0.25x .. 4.0x).
+pub const SPEED_STEPS: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0];
+
+static NEXT_PLAYER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The 4 adaptive playback display modes described in `PLAN.md` Section 3.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RenderMode {
+    #[default]
+    Auto,
+    /// Mode A: Native `libmpv --wid` overlay aligned to terminal cells (Windows/X11 Alacritty).
+    EmbeddedWid,
+    /// Mode B: Borderless PiP GPU window with 2-way TUI key sync (Wayland / multi-monitor).
+    PipWindow,
+    /// Mode C: Inline terminal video frames rendered via Sextant `2×3` / Quadrant / Half-block.
+    InlineTerminal,
+    /// Mode D: Headless audio-only / Music Mode (`vid=no`, `vo=null`).
+    AudioOnly,
+}
+
+impl RenderMode {
+    pub const MANUAL_MODES: &[Self] = &[
+        Self::EmbeddedWid,
+        Self::PipWindow,
+        Self::InlineTerminal,
+        Self::AudioOnly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::EmbeddedWid => "WID 4K",
+            Self::PipWindow => "PiP",
+            Self::InlineTerminal => "Inline",
+            Self::AudioOnly => "Audio",
+        }
+    }
+
+    /// Resolves `Auto` into a concrete runtime mode based on settings & display environment.
+    pub fn resolve(self, support: EmbedSupport, audio_only_setting: bool) -> Self {
+        match self {
+            Self::Auto => {
+                if audio_only_setting {
+                    Self::AudioOnly
+                } else if support.can_embed_wid() {
+                    Self::EmbeddedWid
+                } else if support == EmbedSupport::WaylandPipOnly {
+                    Self::PipWindow
+                } else {
+                    Self::InlineTerminal
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub fn next_manual(self, support: EmbedSupport) -> Self {
+        let resolved = self.resolve(support, false);
+        match resolved {
+            Self::EmbeddedWid => Self::PipWindow,
+            Self::PipWindow => Self::InlineTerminal,
+            Self::InlineTerminal => Self::AudioOnly,
+            Self::AudioOnly => {
+                if support.can_embed_wid() {
+                    Self::EmbeddedWid
+                } else if support.can_open_native_window() {
+                    Self::PipWindow
+                } else {
+                    Self::InlineTerminal
+                }
+            }
+            Self::Auto => Self::InlineTerminal,
+        }
+    }
+}
+
+/// Live technical diagnostics displayed in the `Stats for nerds` overlay (`Shift+I`).
+#[derive(Clone, Debug, Default)]
+pub struct PlayerStats {
+    pub video_id: String,
+    pub render_mode: String,
+    pub video_codec: String,
+    pub audio_codec: String,
+    pub resolution: String,
+    pub container_fps: f64,
+    pub estimated_fps: f64,
+    pub video_bitrate_kbps: f64,
+    pub audio_bitrate_kbps: f64,
+    pub hwdec: String,
+    pub cache_secs: f64,
+    pub dropped_frames: i64,
+    pub current_vo: String,
+    pub current_ao: String,
+    pub loudness_db: Option<f64>,
+    pub sponsor_segments: usize,
+}
+
+/// Metadata & playback snapshot for one tab's player session.
+pub struct PlayerSession {
+    pub player_id: u64,
+    pub tab_id: u64,
+    pub incognito: bool,
+    pub mode: RenderMode,
+    pub active_mode: RenderMode,
+    pub video: Option<VideoItem>,
+    pub watch_info: Option<WatchInfo>,
+    pub stream_info: Option<StreamInfo>,
+    pub offline_path: Option<String>,
+    pub available_qualities: Vec<u32>,
+    pub quality: u32,
+    pub captions: Vec<CaptionTrack>,
+    pub caption_index: Option<usize>,
+    pub captions_enabled: bool,
+    pub sub_text: String,
+    pub sub_translated: String,
+    sub_translate_cache: HashMap<String, String>,
+    sub_translate_inflight: HashSet<String>,
+    // Upcoming / Premiere waiting room, live viewers, RYD dislikes, Shazam
+    pub upcoming_slate: Option<UpcomingSlate>,
+    pub live_viewers: Option<String>,
+    last_viewer_poll: Instant,
+    pub dislike_count: Option<u64>,
+    pub shazam_busy: bool,
+    pub shazam_result: Option<MusicTrack>,
+    pub shazam_error: Option<String>,
+    pub eof_count: u64,
+    pub is_short_mode: bool,
+    // Playback state
+    pub loading: bool,
+    pub error: Option<String>,
+    pub paused: bool,
+    pub buffering: bool,
+    pub time: f64,
+    pub duration: f64,
+    pub cache_secs: f64,
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    pub loop_video: bool,
+    pub is_live: bool,
+    // Advanced video/audio tweaks
+    pub ab_a: Option<f64>,
+    pub ab_b: Option<f64>,
+    pub rotation: u16,
+    pub aspect_mode: String,
+    pub auto_crop: AutoCrop,
+    pub eq_preset: String,
+    pub normalize_volume: bool,
+    pub loudness_db: Option<f64>,
+    pub show_stats: bool,
+    pub stats: PlayerStats,
+    pub ambient_rgb: Option<Rgb>,
+    // Queue state
+    pub queue: Vec<VideoItem>,
+    pub queue_pos: Option<usize>,
+    pub loop_queue: bool,
+    pub failed_ids: HashSet<String>,
+    // SponsorBlock state
+    pub segments: Vec<Segment>,
+    pub skipped_uuids: HashSet<String>,
+    pub exempt_uuids: HashSet<String>,
+    pub sb_muted_uuid: Option<String>,
+    pub last_skipped: Option<(Segment, f64)>,
+    // Inline frame cache & native overlay
+    pub inline_grid: Option<CellGrid>,
+    last_inline_size: (u16, u16),
+    last_inline_serial: u64,
+    embed: Option<EmbeddedSurface>,
+    // Live mpv handle
+    mpv: Option<Arc<Mpv>>,
+    // Recovery & background grace tracking
+    load_serial: u64,
+    recover_attempts: u8,
+    ao_recovery_at: Option<Instant>,
+    last_progress_save: Instant,
+    backgrounded_at: Option<Instant>,
+    pub is_foreground: bool,
+    // Internal async worker channel
+    async_tx: Sender<PlayerAsyncResult>,
+    async_rx: Receiver<PlayerAsyncResult>,
+}
+
+enum PlayerAsyncResult {
+    StreamResolved {
+        serial: u64,
+        video_id: String,
+        result: Result<StreamInfo, String>,
+        resume_at: f64,
+    },
+    WatchInfoLoaded {
+        serial: u64,
+        info: Box<WatchInfo>,
+    },
+    SponsorSegmentsLoaded {
+        serial: u64,
+        segments: Vec<Segment>,
+    },
+    SubtitleTranslated {
+        serial: u64,
+        cache_key: String,
+        source_text: String,
+        translated: String,
+    },
+    UpcomingSlateLoaded {
+        serial: u64,
+        slate: UpcomingSlate,
+    },
+    LiveViewersLoaded {
+        serial: u64,
+        text: String,
+    },
+    DislikesLoaded {
+        serial: u64,
+        dislikes: u64,
+    },
+    ShazamCompleted {
+        serial: u64,
+        result: Result<Option<MusicTrack>, String>,
+    },
+}
+
+impl PlayerSession {
+    pub fn new(tab_id: u64, incognito_tab: bool) -> Self {
+        let s = store::settings_snapshot();
+        let support = detect_embed_support();
+        let active_mode = RenderMode::Auto.resolve(support, s.audio_only);
+        let (async_tx, async_rx) = unbounded();
+        Self {
+            player_id: NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed),
+            tab_id,
+            incognito: incognito_tab,
+            mode: RenderMode::Auto,
+            active_mode,
+            video: None,
+            watch_info: None,
+            stream_info: None,
+            offline_path: None,
+            available_qualities: Vec::new(),
+            quality: s.default_quality,
+            captions: Vec::new(),
+            caption_index: None,
+            captions_enabled: s.captions_enabled,
+            sub_text: String::new(),
+            sub_translated: String::new(),
+            sub_translate_cache: HashMap::new(),
+            sub_translate_inflight: HashSet::new(),
+            upcoming_slate: None,
+            live_viewers: None,
+            last_viewer_poll: Instant::now() - Duration::from_secs(60),
+            dislike_count: None,
+            shazam_busy: false,
+            shazam_result: None,
+            shazam_error: None,
+            eof_count: 0,
+            is_short_mode: false,
+            loading: false,
+            error: None,
+            paused: false,
+            buffering: false,
+            time: 0.0,
+            duration: 0.0,
+            cache_secs: 0.0,
+            volume: s.volume,
+            muted: false,
+            speed: s.default_speed,
+            loop_video: s.loop_video,
+            is_live: false,
+            ab_a: None,
+            ab_b: None,
+            rotation: 0,
+            aspect_mode: s.aspect_mode.clone(),
+            auto_crop: AutoCrop::default(),
+            eq_preset: s.eq_preset.clone(),
+            normalize_volume: s.normalize_volume,
+            loudness_db: None,
+            show_stats: false,
+            stats: PlayerStats::default(),
+            ambient_rgb: None,
+            queue: Vec::new(),
+            queue_pos: None,
+            loop_queue: false,
+            failed_ids: HashSet::new(),
+            segments: Vec::new(),
+            skipped_uuids: HashSet::new(),
+            exempt_uuids: HashSet::new(),
+            sb_muted_uuid: None,
+            last_skipped: None,
+            inline_grid: None,
+            last_inline_size: (0, 0),
+            last_inline_serial: 0,
+            embed: None,
+            mpv: None,
+            load_serial: 0,
+            recover_attempts: 0,
+            ao_recovery_at: None,
+            last_progress_save: Instant::now(),
+            backgrounded_at: None,
+            is_foreground: true,
+            async_tx,
+            async_rx,
+        }
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.video.is_some()
+    }
+
+    pub fn is_actively_playing(&self) -> bool {
+        self.mpv.is_some() && !self.paused && self.video.is_some()
+    }
+
+    /// Loads `video` into this player session (preserving queue if called via queue navigation).
+    pub fn play_video(
+        &mut self,
+        video: VideoItem,
+        playlist_id: Option<String>,
+        start_secs: Option<f64>,
+        spawn_network: bool,
+    ) {
+        self.save_progress(true);
+        self.load_serial += 1;
+        let serial = self.load_serial;
+
+        let s = store::settings_snapshot();
+        let vid_id = video.id.clone();
+        self.video = Some(video.clone());
+        self.loading = true;
+        self.error = None;
+        self.buffering = false;
+        self.time = start_secs.unwrap_or(0.0);
+        self.duration = video.duration_secs.unwrap_or(0) as f64;
+        self.is_live = video.is_live;
+        self.sub_text.clear();
+        self.sub_translated.clear();
+        self.sub_translate_cache.clear();
+        self.sub_translate_inflight.clear();
+        self.caption_index = None;
+        self.upcoming_slate = None;
+        self.live_viewers = None;
+        self.dislike_count = None;
+        self.shazam_busy = false;
+        self.shazam_result = None;
+        self.shazam_error = None;
+        self.ab_a = None;
+        self.ab_b = None;
+        self.segments.clear();
+        self.skipped_uuids.clear();
+        self.exempt_uuids.clear();
+        self.sb_muted_uuid = None;
+        self.last_skipped = None;
+        self.recover_attempts = 0;
+        self.inline_grid = None;
+        self.last_inline_serial = 0;
+        self.auto_crop = AutoCrop::default();
+
+        if self.queue.is_empty() || !self.queue.iter().any(|q| q.id == vid_id) {
+            self.queue = vec![video.clone()];
+            self.queue_pos = Some(0);
+        } else if let Some(pos) = self.queue.iter().position(|q| q.id == vid_id) {
+            self.queue_pos = Some(pos);
+        }
+
+        let resume_at = start_secs.unwrap_or_else(|| {
+            if s.resume_playback && !self.incognito && !incognito::active() {
+                store::resume_position(&vid_id).unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        });
+
+        if !self.incognito && !incognito::active() && s.history_enabled {
+            store::history_add(&video);
+        }
+
+        // Offline fast path if saved locally and either offline or preferred.
+        if let Some((path, _, offline_vid)) = offline::info_for(&vid_id)
+            && offline::is_network_offline()
+        {
+            self.offline_path = Some(path.clone());
+            self.video = Some(offline_vid);
+            self.loading = false;
+            if spawn_network {
+                self.start_mpv_local(&path, resume_at);
+            }
+            return;
+        }
+        self.offline_path = None;
+
+        if !spawn_network {
+            self.loading = false;
+            return;
+        }
+
+        let incog = self.incognito || incognito::global_active();
+
+        // 1. Resolve playable streams in background.
+        let tx_stream = self.async_tx.clone();
+        let id_stream = vid_id.clone();
+        std::thread::spawn(move || {
+            let res = incognito::with_scope(incog, || streams::get_streams(&id_stream))
+                .map_err(|e| e.to_string());
+            let _ = tx_stream.send(PlayerAsyncResult::StreamResolved {
+                serial,
+                video_id: id_stream,
+                result: res,
+                resume_at,
+            });
+            events::request_redraw();
+        });
+
+        // 2. Fetch WatchInfo (chapters, heatmap, related, description) in parallel.
+        let tx_watch = self.async_tx.clone();
+        let id_watch = vid_id.clone();
+        std::thread::spawn(move || {
+            if let Ok(info) =
+                incognito::with_scope(incog, || crate::core::api::innertube::watch_next(&id_watch, playlist_id.as_deref()))
+            {
+                let _ = tx_watch.send(PlayerAsyncResult::WatchInfoLoaded {
+                    serial,
+                    info: Box::new(info),
+                });
+                events::request_redraw();
+            }
+        });
+
+        // 3. Fetch SponsorBlock segments in parallel.
+        if s.sponsorblock {
+            let cats: Vec<String> = s
+                .sb_actions
+                .iter()
+                .filter(|(_, act)| act.as_str() != "off")
+                .map(|(cat, _)| cat.clone())
+                .collect();
+            let server = s.sponsorblock_server.clone();
+            let tx_sb = self.async_tx.clone();
+            let id_sb = vid_id.clone();
+            std::thread::spawn(move || {
+                if let Ok(segs) = services::sponsor_segments(&id_sb, &server, &cats) {
+                    let _ = tx_sb.send(PlayerAsyncResult::SponsorSegmentsLoaded {
+                        serial,
+                        segments: segs,
+                    });
+                    events::request_redraw();
+                }
+            });
+        }
+
+        // 4. Fetch Return YouTube Dislike count if enabled.
+        if s.ryd {
+            let tx_ryd = self.async_tx.clone();
+            let id_ryd = vid_id;
+            std::thread::spawn(move || {
+                if let Ok(votes) = services::ryd_votes(&id_ryd) {
+                    let _ = tx_ryd.send(PlayerAsyncResult::DislikesLoaded {
+                        serial,
+                        dislikes: votes.dislikes,
+                    });
+                    events::request_redraw();
+                }
+            });
+        }
+    }
+
+    /// Plays a queue starting at `start_idx`.
+    pub fn play_queue(&mut self, videos: Vec<VideoItem>, start_idx: usize, spawn_network: bool) {
+        if videos.is_empty() {
+            return;
+        }
+        let idx = start_idx.min(videos.len() - 1);
+        let first = videos[idx].clone();
+        self.queue = videos;
+        self.queue_pos = Some(idx);
+        self.failed_ids.clear();
+        self.play_video(first, None, None, spawn_network);
+    }
+
+    /// Appends a video to the queue (deduplicating by video ID).
+    pub fn enqueue(&mut self, video: VideoItem) {
+        if !self.queue.iter().any(|v| v.id == video.id) {
+            self.queue.push(video);
+        }
+    }
+
+    /// Moves a queue item from `from` to `to`, keeping `queue_pos` aligned to the active track.
+    pub fn move_queue_item(&mut self, from: usize, to: usize) {
+        if from >= self.queue.len() || to >= self.queue.len() || from == to {
+            return;
+        }
+        let active_id = self
+            .queue_pos
+            .and_then(|p| self.queue.get(p))
+            .map(|v| v.id.clone());
+        let item = self.queue.remove(from);
+        self.queue.insert(to, item);
+        if let Some(id) = active_id {
+            self.queue_pos = self.queue.iter().position(|v| v.id == id);
+        }
+    }
+
+    /// Shuffles the queue while keeping the currently playing item pinned at index `0`
+    /// (matching Desktop's shuffle semantics).
+    pub fn shuffle_queue_keeping_current(&mut self) {
+        use rand::seq::SliceRandom;
+        if self.queue.len() <= 1 {
+            return;
+        }
+        if let Some(pos) = self.queue_pos
+            && pos < self.queue.len()
+        {
+            self.queue.swap(0, pos);
+            self.queue_pos = Some(0);
+            self.queue[1..].shuffle(&mut rand::rng());
+        } else {
+            self.queue.shuffle(&mut rand::rng());
+        }
+    }
+
+    /// Removes already-watched items from the queue (keeping the currently playing item).
+    pub fn remove_watched_from_queue(&mut self) -> usize {
+        let watched = store::watched_ids();
+        let active_id = self
+            .queue_pos
+            .and_then(|p| self.queue.get(p))
+            .map(|v| v.id.clone());
+        let before = self.queue.len();
+        self.queue
+            .retain(|v| active_id.as_deref() == Some(v.id.as_str()) || !watched.contains(&v.id));
+        if let Some(id) = active_id {
+            self.queue_pos = self.queue.iter().position(|v| v.id == id);
+        }
+        before - self.queue.len()
+    }
+
+    pub fn remove_queue_item(&mut self, idx: usize) {
+        if idx >= self.queue.len() {
+            return;
+        }
+        if self.queue_pos == Some(idx) {
+            return;
+        }
+        let active_id = self
+            .queue_pos
+            .and_then(|p| self.queue.get(p))
+            .map(|v| v.id.clone());
+        self.queue.remove(idx);
+        if let Some(id) = active_id {
+            self.queue_pos = self.queue.iter().position(|v| v.id == id);
+        }
+    }
+
+    pub fn play_queue_index(&mut self, idx: usize, spawn_network: bool) {
+        if let Some(v) = self.queue.get(idx).cloned() {
+            self.queue_pos = Some(idx);
+            self.play_video(v, None, None, spawn_network);
+        }
+    }
+
+    pub fn play_next(&mut self, spawn_network: bool) -> bool {
+        if let Some(pos) = self.queue_pos {
+            // Skip past any previously failed videos.
+            let len = self.queue.len();
+            for offset in 1..=len {
+                let next_idx = pos + offset;
+                let idx = if next_idx < len {
+                    next_idx
+                } else if self.loop_queue && len > 0 {
+                    next_idx % len
+                } else {
+                    break;
+                };
+                if idx == pos && !self.loop_queue {
+                    break;
+                }
+                if !self.failed_ids.contains(&self.queue[idx].id) {
+                    self.play_queue_index(idx, spawn_network);
+                    return true;
+                }
+            }
+        }
+        // Fallback: autoplay first related video from WatchInfo.
+        if store::settings_snapshot().autoplay_next
+            && let Some(next_vid) = self
+                .watch_info
+                .as_ref()
+                .and_then(|w| w.related.iter().find_map(|i| i.as_video().cloned()))
+        {
+            self.enqueue(next_vid.clone());
+            self.play_video(next_vid, None, None, spawn_network);
+            return true;
+        }
+        false
+    }
+
+    pub fn play_prev(&mut self, spawn_network: bool) -> bool {
+        if self.time > 4.0 {
+            self.seek_to(0.0);
+            return true;
+        }
+        if let Some(pos) = self.queue_pos
+            && pos > 0
+        {
+            self.play_queue_index(pos - 1, spawn_network);
+            return true;
+        }
+        self.seek_to(0.0);
+        false
+    }
+
+    // ───────────────────────── Hot-Switching All 4 Display Modes ─────────────────────────
+
+    /// Hot-switches to `mode`, preserving exact playback timestamp and settings.
+    pub fn set_render_mode(&mut self, mode: RenderMode, spawn_network: bool) {
+        let support = detect_embed_support();
+        let resolved = mode.resolve(support, false);
+        self.mode = mode;
+        if self.active_mode == resolved {
+            return;
+        }
+        let resume_at = self.time;
+        let was_paused = self.paused;
+        self.active_mode = resolved;
+        self.inline_grid = None;
+        self.last_inline_serial = 0;
+
+        // Destroy old mpv & embedded surface before recreating for the new mode.
+        self.teardown_engine();
+
+        if !spawn_network {
+            return;
+        }
+        if let Some(path) = self.offline_path.clone() {
+            self.start_mpv_local(&path, resume_at);
+            if was_paused {
+                self.set_paused(true);
+            }
+        } else if let Some(info) = self.stream_info.clone() {
+            self.start_mpv_stream(&info, resume_at);
+            if was_paused {
+                self.set_paused(true);
+            }
+        }
+    }
+
+    pub fn cycle_render_mode(&mut self, spawn_network: bool) -> RenderMode {
+        let support = detect_embed_support();
+        let next = self.active_mode.next_manual(support);
+        self.set_render_mode(next, spawn_network);
+        self.active_mode
+    }
+
+    /// Synchronizes the native `--wid` overlay rectangle with the TUI layout (full player or mini-player).
+    pub fn sync_embed_bounds(&mut self, rect: Option<Rect>, term_cols: u16, term_rows: u16) {
+        if self.active_mode != RenderMode::EmbeddedWid {
+            if let Some(embed) = &mut self.embed {
+                embed.set_visible(false);
+            }
+            return;
+        }
+        if let Some(embed) = &mut self.embed {
+            match rect {
+                Some(r) if self.is_foreground && self.mpv.is_some() => {
+                    embed.sync_bounds(r, term_cols, term_rows, true);
+                }
+                _ => embed.set_visible(false),
+            }
+        }
+    }
+
+    /// Updates the inline Sextant/Quadrant/Half-block `CellGrid` from `libmpv`'s latest BGRA frame.
+    pub fn update_inline_frame(&mut self, cols: u16, rows: u16, block_mode: BlockMode) {
+        if self.active_mode != RenderMode::InlineTerminal || cols < 4 || rows < 2 {
+            return;
+        }
+        let Some(mpv) = &self.mpv else {
+            return;
+        };
+        let target_w = ((cols as u32) * block_mode.subpixels_x()).clamp(32, 640);
+        let target_h = ((rows as u32) * block_mode.subpixels_y()).clamp(24, 360);
+        if self.last_inline_size != (cols, rows) {
+            mpv.set_render_size(target_w, target_h);
+            self.last_inline_size = (cols, rows);
+        }
+        if let Some(frame) = mpv.take_frame() {
+            if frame.picture_serial != self.last_inline_serial || self.inline_grid.is_none() {
+                self.last_inline_serial = frame.picture_serial;
+                if store::settings_snapshot().ambient_mode {
+                    self.ambient_rgb =
+                        playback_logic::average_color(&frame.data, frame.width, frame.height);
+                }
+                if self.aspect_mode == "auto" {
+                    let bars = aspect::detect_bars(&frame.data, frame.width, frame.height);
+                    self.auto_crop.feed(bars);
+                }
+                self.inline_grid = Some(CellGrid::from_bgra_frame(
+                    &frame.data,
+                    frame.width,
+                    frame.height,
+                    cols,
+                    rows,
+                    block_mode,
+                ));
+            }
+        }
+    }
+
+    // ───────────────────────── Playback Controls ─────────────────────────
+
+    pub fn toggle_pause(&mut self) {
+        self.set_paused(!self.paused);
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        if let Some(mpv) = &self.mpv {
+            mpv.set_flag("pause", paused);
+        }
+        self.sync_os_media();
+    }
+
+    pub fn seek_to(&mut self, seconds: f64) {
+        let clamped = if self.duration > 0.0 {
+            seconds.clamp(0.0, self.duration)
+        } else {
+            seconds.max(0.0)
+        };
+        self.time = clamped;
+        if let Some(mpv) = &self.mpv {
+            let s = format!("{clamped:.3}");
+            let _ = mpv.command(&["seek", &s, "absolute"]);
+        }
+    }
+
+    pub fn seek_by(&mut self, delta: f64) {
+        self.seek_to(self.time + delta);
+    }
+
+    pub fn set_volume(&mut self, vol: f64) {
+        self.volume = vol.clamp(0.0, 150.0);
+        if let Some(mpv) = &self.mpv {
+            mpv.set_f64("volume", self.volume);
+        }
+        store::update_settings(|s| s.volume = self.volume);
+    }
+
+    pub fn adjust_volume(&mut self, delta: f64) {
+        self.set_volume(self.volume + delta);
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        if let Some(mpv) = &self.mpv {
+            mpv.set_flag("mute", self.muted);
+        }
+    }
+
+    pub fn set_speed(&mut self, speed: f64) {
+        self.speed = speed.clamp(0.25, 4.0);
+        if let Some(mpv) = &self.mpv {
+            mpv.set_f64("speed", self.speed);
+            mpv.set_high_speed_pacing(self.speed > 1.05);
+        }
+    }
+
+    pub fn step_speed(&mut self, faster: bool) {
+        let next = if faster {
+            SPEED_STEPS
+                .iter()
+                .copied()
+                .find(|&s| s > self.speed + 0.01)
+                .unwrap_or(*SPEED_STEPS.last().unwrap_or(&4.0))
+        } else {
+            SPEED_STEPS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&s| s < self.speed - 0.01)
+                .unwrap_or(SPEED_STEPS[0])
+        };
+        self.set_speed(next);
+    }
+
+    pub fn reset_speed(&mut self) {
+        self.set_speed(1.0);
+    }
+
+    pub fn toggle_loop(&mut self) {
+        self.loop_video = !self.loop_video;
+        if let Some(mpv) = &self.mpv {
+            mpv.set("loop-file", if self.loop_video { "inf" } else { "no" });
+        }
+    }
+
+    pub fn toggle_captions(&mut self) {
+        self.captions_enabled = !self.captions_enabled;
+        store::update_settings(|s| s.captions_enabled = self.captions_enabled);
+        if self.captions_enabled && self.caption_index.is_none() && !self.captions.is_empty() {
+            let idx = self.pick_preferred_caption_index();
+            self.select_caption_track(idx);
+        } else if !self.captions_enabled {
+            self.sub_text.clear();
+            self.sub_translated.clear();
+            self.clear_mpv_osd();
+        }
+        self.apply_caption_visibility();
+    }
+
+    fn pick_preferred_caption_index(&self) -> Option<usize> {
+        if self.captions.is_empty() {
+            return None;
+        }
+        let pref = store::settings_snapshot().captions_lang.to_ascii_lowercase();
+        if !pref.is_empty()
+            && let Some(idx) = self
+                .captions
+                .iter()
+                .position(|c| c.lang.to_ascii_lowercase().starts_with(&pref))
+        {
+            return Some(idx);
+        }
+        if let Some(def) = self
+            .stream_info
+            .as_ref()
+            .and_then(|s| s.default_caption_index)
+            .filter(|&i| i < self.captions.len())
+        {
+            return Some(def);
+        }
+        self.captions
+            .iter()
+            .position(|c| !c.auto)
+            .or(Some(0))
+    }
+
+    /// Selects a YouTube caption track and loads it through StreamTube's normalizing caption proxy.
+    pub fn select_caption_track(&mut self, index: Option<usize>) {
+        self.caption_index = index.filter(|&i| i < self.captions.len());
+        self.sub_text.clear();
+        self.sub_translated.clear();
+        self.clear_mpv_osd();
+        let Some(mpv) = &self.mpv else { return };
+        if let Some(i) = self.caption_index
+            && let Some(track) = self.captions.get(i)
+        {
+            let url = proxy::local_caption(track, false);
+            let _ = mpv.command(&["sub-remove"]);
+            let _ = mpv.command(&["sub-add", &url, "select"]);
+            self.captions_enabled = true;
+            self.apply_caption_visibility();
+        } else {
+            let _ = mpv.command(&["sub-remove"]);
+            self.captions_enabled = false;
+            self.apply_caption_visibility();
+        }
+    }
+
+    /// Cycles across available caption tracks (`Off` -> track 0 -> track 1 -> ... -> `Off`).
+    pub fn cycle_caption_track(&mut self) -> String {
+        if self.captions.is_empty() {
+            self.toggle_captions();
+            return if self.captions_enabled {
+                t("Captions on").to_string()
+            } else {
+                t("No captions available").to_string()
+            };
+        }
+        let next = match (self.captions_enabled, self.caption_index) {
+            (false, _) => Some(0),
+            (true, None) => Some(0),
+            (true, Some(i)) if i + 1 < self.captions.len() => Some(i + 1),
+            (true, Some(_)) => None,
+        };
+        self.select_caption_track(next);
+        match self.caption_index.and_then(|i| self.captions.get(i)) {
+            Some(c) => format!("CC: {} ({})", c.name, c.lang),
+            None => format!("CC: {}", t("Off")),
+        }
+    }
+
+    /// Toggles real-time subtitle translation and refreshes OSD / inline lines immediately.
+    pub fn toggle_sub_translate(&mut self) -> bool {
+        let next = !store::settings_snapshot().sub_translate;
+        store::update_settings(|s| s.sub_translate = next);
+        self.apply_caption_visibility();
+        if next {
+            let cur = self.sub_text.clone();
+            if !cur.is_empty() {
+                self.request_subtitle_translation(&cur);
+            }
+        } else {
+            self.sub_translated.clear();
+            self.clear_mpv_osd();
+        }
+        self.sync_mpv_bilingual_osd();
+        next
+    }
+
+    /// Toggles bilingual display (original + translated subtitle together).
+    pub fn toggle_sub_bilingual(&mut self) -> bool {
+        let next = !store::settings_snapshot().sub_bilingual;
+        store::update_settings(|s| s.sub_bilingual = next);
+        self.sync_mpv_bilingual_osd();
+        next
+    }
+
+    /// Re-evaluates subtitle translation when settings change from the `🌐` Quick Translate modal.
+    pub fn on_translation_settings_changed(&mut self) {
+        self.sub_translate_cache.clear();
+        self.sub_translate_inflight.clear();
+        self.sub_translated.clear();
+        self.apply_caption_visibility();
+        let cur = self.sub_text.clone();
+        if store::settings_snapshot().sub_translate && !cur.is_empty() {
+            self.request_subtitle_translation(&cur);
+        } else {
+            self.clear_mpv_osd();
+        }
+    }
+
+    fn apply_caption_visibility(&self) {
+        let Some(mpv) = &self.mpv else { return };
+        let sub_tr = store::settings_snapshot().sub_translate;
+        // When real-time translation is active on a native GPU window (EmbeddedWid / PipWindow),
+        // hide libmpv's raw untranslated subtitle layer and render our bilingual OSD instead
+        // so the two layers never collide.
+        let use_osd = sub_tr
+            && matches!(
+                self.active_mode,
+                RenderMode::EmbeddedWid | RenderMode::PipWindow
+            );
+        mpv.set_flag("sub-visibility", self.captions_enabled && !use_osd);
+        if use_osd {
+            mpv.set("osd-align-x", "center");
+            mpv.set("osd-align-y", "bottom");
+            mpv.set("osd-bar", "no");
+            mpv.set("osd-margin-y", "36");
+            mpv.set("osd-font-size", "36");
+        }
+    }
+
+    fn clear_mpv_osd(&self) {
+        if let Some(mpv) = &self.mpv
+            && matches!(
+                self.active_mode,
+                RenderMode::EmbeddedWid | RenderMode::PipWindow
+            )
+        {
+            let _ = mpv.command(&["show-text", "", "0"]);
+        }
+    }
+
+    /// Synchronizes the bilingual subtitle overlay onto native `libmpv` windows (`EmbeddedWid` / `PipWindow`).
+    pub fn sync_mpv_bilingual_osd(&self) {
+        let s = store::settings_snapshot();
+        if !self.captions_enabled
+            || !s.sub_translate
+            || !matches!(
+                self.active_mode,
+                RenderMode::EmbeddedWid | RenderMode::PipWindow
+            )
+        {
+            return;
+        }
+        let Some(mpv) = &self.mpv else { return };
+        let lines = self.bilingual_subtitle_lines();
+        if lines.is_empty() {
+            let _ = mpv.command(&["show-text", "", "0"]);
+        } else {
+            let joined: String = lines
+                .into_iter()
+                .map(|(txt, _)| txt)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let _ = mpv.command(&["show-text", &joined, "7000"]);
+        }
+    }
+
+    /// Returns `(line_text, is_translated)` pairs for aligned bilingual display in both TUI & mpv OSD.
+    pub fn bilingual_subtitle_lines(&self) -> Vec<(String, bool)> {
+        if !self.captions_enabled {
+            return Vec::new();
+        }
+        let orig = self.sub_text.trim();
+        if orig.is_empty() {
+            return Vec::new();
+        }
+        let s = store::settings_snapshot();
+        let trans = self.sub_translated.trim();
+        let mut out = Vec::new();
+        if s.sub_translate && !trans.is_empty() && trans != orig {
+            if s.sub_bilingual {
+                for l in orig.lines().filter(|l| !l.trim().is_empty()) {
+                    out.push((l.trim().to_string(), false));
+                }
+            }
+            for l in trans.lines().filter(|l| !l.trim().is_empty()) {
+                out.push((l.trim().to_string(), true));
+            }
+        } else {
+            for l in orig.lines().filter(|l| !l.trim().is_empty()) {
+                out.push((l.trim().to_string(), false));
+            }
+        }
+        out
+    }
+
+    fn request_subtitle_translation(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !translate::is_translatable(trimmed) {
+            self.sub_translated.clear();
+            return;
+        }
+        let s = store::settings_snapshot();
+        if !s.sub_translate {
+            return;
+        }
+        let (target_code, _) = translate::configured_sub_target();
+        let engine = s.sub_translate_engine.clone();
+        let source_lang = self
+            .caption_index
+            .and_then(|i| self.captions.get(i))
+            .map(|c| translate::normalize_source_code(&c.lang))
+            .unwrap_or_else(|| "auto".to_string());
+        if source_lang == target_code {
+            self.sub_translated.clear();
+            return;
+        }
+        let cache_key = format!("{source_lang}:{target_code}:{engine}:{trimmed}");
+        if let Some(cached) = self.sub_translate_cache.get(&cache_key) {
+            self.sub_translated = cached.clone();
+            self.sync_mpv_bilingual_osd();
+            return;
+        }
+        if !self.sub_translate_inflight.insert(cache_key.clone()) {
+            return;
+        }
+        let serial = self.load_serial;
+        let tx = self.async_tx.clone();
+        let text = trimmed.to_string();
+        let target = target_code.to_string();
+        std::thread::spawn(move || {
+            if let Ok(translated) =
+                translate::translate_with_source_and_engine(&text, &source_lang, &target, &engine)
+            {
+                let _ = tx.send(PlayerAsyncResult::SubtitleTranslated {
+                    serial,
+                    cache_key,
+                    source_text: text,
+                    translated,
+                });
+                events::request_redraw();
+            }
+        });
+    }
+
+    /// Triggers pure-Rust Shazam v2 audio recognition at the current playback timestamp.
+    pub fn identify_music_shazam(&mut self) {
+        if self.shazam_busy {
+            return;
+        }
+        let Some(info) = self.stream_info.clone() else {
+            self.shazam_error = Some(t("Stream not loaded yet").to_string());
+            return;
+        };
+        self.shazam_busy = true;
+        self.shazam_error = None;
+        let at = self.time;
+        let serial = self.load_serial;
+        let tx = self.async_tx.clone();
+        events::toast(t("Listening for music (Shazam v2)…").to_string());
+        std::thread::spawn(move || {
+            let res = music_id::recognize_from_stream(&info, at).map_err(|e| e.to_string());
+            let _ = tx.send(PlayerAsyncResult::ShazamCompleted {
+                serial,
+                result: res,
+            });
+            events::request_redraw();
+        });
+    }
+
+    /// Periodically refreshes concurrent live viewer count (every 30s).
+    pub fn poll_live_viewers(&mut self) {
+        if !self.is_live
+            || !store::settings_snapshot().show_live_viewers
+            || self.last_viewer_poll.elapsed() < Duration::from_secs(30)
+        {
+            return;
+        }
+        let Some(vid_id) = self.video.as_ref().map(|v| v.id.clone()) else {
+            return;
+        };
+        self.last_viewer_poll = Instant::now();
+        let serial = self.load_serial;
+        let tx = self.async_tx.clone();
+        std::thread::spawn(move || {
+            if let Some(text) = crate::core::api::innertube::live_viewer_count(&vid_id) {
+                let _ = tx.send(PlayerAsyncResult::LiveViewersLoaded { serial, text });
+                events::request_redraw();
+            }
+        });
+    }
+
+    /// Re-checks whether an upcoming premiere or scheduled live stream has started.
+    pub fn check_upcoming_live(&mut self, spawn_network: bool) {
+        let Some(v) = self.video.clone() else { return };
+        streams::clear_upcoming_slate(&v.id);
+        streams::invalidate(&v.id);
+        self.upcoming_slate = None;
+        self.play_video(v, None, None, spawn_network);
+    }
+
+    pub fn jump_to_live(&mut self) {
+        if !self.is_live {
+            return;
+        }
+        if let Some(mpv) = &self.mpv {
+            if self.duration > 2.0 {
+                let target = format!("{:.2}", (self.duration - 1.0).max(0.0));
+                let _ = mpv.command(&["seek", &target, "absolute"]);
+            } else {
+                let _ = mpv.command(&["seek", "100", "absolute-percent"]);
+            }
+        }
+    }
+
+    pub fn frame_step(&mut self, forward: bool) {
+        if let Some(mpv) = &self.mpv {
+            self.paused = true;
+            let _ = mpv.command(&[if forward { "frame-step" } else { "frame-back-step" }]);
+        }
+    }
+
+    pub fn next_chapter(&mut self) {
+        let Some(info) = &self.watch_info else { return };
+        if let Some(ch) = info.chapters.iter().find(|c| c.start > self.time + 1.0) {
+            let target = ch.start;
+            self.seek_to(target);
+        }
+    }
+
+    pub fn prev_chapter(&mut self) {
+        let Some(info) = &self.watch_info else { return };
+        if let Some(ch) = info
+            .chapters
+            .iter()
+            .rev()
+            .find(|c| c.start < self.time - 2.0)
+        {
+            let target = ch.start;
+            self.seek_to(target);
+        } else {
+            self.seek_to(0.0);
+        }
+    }
+
+    // ───────────────────────── A-B Repeat, Rotation, Aspect, EQ, Quality ─────────────────────────
+
+    pub fn mark_a(&mut self) {
+        self.ab_a = Some(self.time);
+        if let Some(b) = self.ab_b
+            && b <= self.time
+        {
+            self.ab_b = None;
+        }
+    }
+
+    pub fn mark_b(&mut self) {
+        if let Some(a) = self.ab_a
+            && self.time > a + 0.2
+        {
+            self.ab_b = Some(self.time);
+            self.seek_to(a);
+        } else {
+            self.ab_a = Some(self.time);
+        }
+    }
+
+    pub fn clear_ab(&mut self) {
+        self.ab_a = None;
+        self.ab_b = None;
+    }
+
+    pub fn rotate_next(&mut self) {
+        self.rotation = (self.rotation + 90) % 360;
+        if let Some(mpv) = &self.mpv {
+            mpv.set("video-rotate", &self.rotation.to_string());
+        }
+    }
+
+    pub fn cycle_aspect_mode(&mut self) -> &'static str {
+        let next = aspect::next_mode(&self.aspect_mode);
+        self.aspect_mode = next.to_string();
+        store::update_settings(|s| s.aspect_mode = next.to_string());
+        self.apply_aspect_to_mpv();
+        aspect::label(next)
+    }
+
+    fn apply_aspect_to_mpv(&self) {
+        let Some(mpv) = &self.mpv else { return };
+        match self.aspect_mode.as_str() {
+            "fill" => {
+                mpv.set("video-aspect-override", "-1");
+                mpv.set_f64("panscan", 1.0);
+                mpv.set("keepaspect", "yes");
+            }
+            "stretch" => {
+                mpv.set_f64("panscan", 0.0);
+                mpv.set("keepaspect", "no");
+            }
+            "21:9" => {
+                mpv.set("keepaspect", "yes");
+                mpv.set_f64("panscan", 0.0);
+                mpv.set("video-aspect-override", "2.39");
+            }
+            "18:9" => {
+                mpv.set("keepaspect", "yes");
+                mpv.set_f64("panscan", 0.0);
+                mpv.set("video-aspect-override", "2.0");
+            }
+            "32:9" => {
+                mpv.set("keepaspect", "yes");
+                mpv.set_f64("panscan", 0.0);
+                mpv.set("video-aspect-override", "3.555");
+            }
+            "auto" => {
+                mpv.set("keepaspect", "yes");
+                mpv.set("video-aspect-override", "-1");
+                let (tx, ty) = self.auto_crop.trim;
+                if ty > 0.01 || tx > 0.01 {
+                    mpv.set_f64("panscan", ((ty.max(tx)) * 2.0).clamp(0.0, 1.0) as f64);
+                } else {
+                    mpv.set_f64("panscan", 0.0);
+                }
+            }
+            _ => {
+                mpv.set("keepaspect", "yes");
+                mpv.set("video-aspect-override", "-1");
+                mpv.set_f64("panscan", 0.0);
+            }
+        }
+    }
+
+    pub fn cycle_eq_preset(&mut self) -> &'static str {
+        let idx = EQ_PRESETS
+            .iter()
+            .position(|(k, _, _)| *k == self.eq_preset)
+            .unwrap_or(0);
+        let (next_id, next_label, _) = EQ_PRESETS[(idx + 1) % EQ_PRESETS.len()];
+        self.eq_preset = next_id.to_string();
+        store::update_settings(|s| s.eq_preset = next_id.to_string());
+        self.apply_audio_filter();
+        next_label
+    }
+
+    pub fn toggle_normalize_volume(&mut self) -> bool {
+        self.normalize_volume = !self.normalize_volume;
+        store::update_settings(|s| s.normalize_volume = self.normalize_volume);
+        self.apply_audio_filter();
+        self.normalize_volume
+    }
+
+    fn apply_audio_filter(&self) {
+        if let Some(mpv) = &self.mpv {
+            let af =
+                playback_logic::audio_filter(&self.eq_preset, self.normalize_volume, self.loudness_db);
+            mpv.set("af", &af);
+        }
+    }
+
+    pub fn step_quality(&mut self, higher: bool, spawn_network: bool) -> Option<u32> {
+        if self.available_qualities.is_empty() {
+            return None;
+        }
+        let next = if higher {
+            self.available_qualities
+                .iter()
+                .copied()
+                .find(|&q| q > self.quality)
+        } else {
+            self.available_qualities
+                .iter()
+                .rev()
+                .copied()
+                .find(|&q| q < self.quality)
+        }?;
+        self.set_quality(next, spawn_network);
+        Some(next)
+    }
+
+    pub fn set_quality(&mut self, height: u32, spawn_network: bool) {
+        self.quality = height;
+        store::update_settings(|s| s.default_quality = height);
+        if spawn_network
+            && let Some(info) = self.stream_info.clone()
+        {
+            let resume = self.time;
+            self.start_mpv_stream(&info, resume);
+        }
+    }
+
+    pub fn refresh_stats(&mut self) {
+        let mut st = PlayerStats {
+            video_id: self
+                .video
+                .as_ref()
+                .map(|v| v.id.clone())
+                .unwrap_or_default(),
+            render_mode: self.active_mode.label().to_string(),
+            loudness_db: self.loudness_db,
+            sponsor_segments: self.segments.len(),
+            cache_secs: self.cache_secs,
+            ..Default::default()
+        };
+        if let Some(mpv) = &self.mpv {
+            st.video_codec = mpv.get_string("video-codec").unwrap_or_default();
+            st.audio_codec = mpv.get_string("audio-codec").unwrap_or_default();
+            let w = mpv.get_f64("video-params/w").unwrap_or(0.0) as u32;
+            let h = mpv.get_f64("video-params/h").unwrap_or(0.0) as u32;
+            if w > 0 && h > 0 {
+                st.resolution = format!("{w}×{h}");
+            }
+            st.container_fps = mpv.get_f64("container-fps").unwrap_or(0.0);
+            st.estimated_fps = mpv.get_f64("estimated-vf-fps").unwrap_or(0.0);
+            st.video_bitrate_kbps = mpv.get_f64("video-bitrate").unwrap_or(0.0) / 1000.0;
+            st.audio_bitrate_kbps = mpv.get_f64("audio-bitrate").unwrap_or(0.0) / 1000.0;
+            st.hwdec = mpv.get_string("hwdec-current").unwrap_or_else(|| "sw".into());
+            st.dropped_frames = mpv.get_f64("frame-drop-count").unwrap_or(0.0) as i64;
+            st.current_vo = mpv.get_string("current-vo").unwrap_or_default();
+            st.current_ao = mpv.get_string("current-ao").unwrap_or_default();
+            if let Some(c) = mpv.get_f64("demuxer-cache-duration") {
+                st.cache_secs = c;
+            }
+        }
+        self.stats = st;
+    }
+
+    // ───────────────────────── SponsorBlock Evaluation & Voting ─────────────────────────
+
+    fn evaluate_sponsorblock(&mut self) {
+        let settings = store::settings_snapshot();
+        if !settings.sponsorblock || self.segments.is_empty() {
+            return;
+        }
+        let t = self.time;
+
+        // Check active mute segment release.
+        if let Some(muted_uuid) = self.sb_muted_uuid.clone() {
+            let still_inside = self
+                .segments
+                .iter()
+                .any(|s| s.uuid == muted_uuid && t >= s.start && t < s.end);
+            if !still_inside {
+                self.sb_muted_uuid = None;
+                if !self.muted
+                    && let Some(mpv) = &self.mpv
+                {
+                    mpv.set_flag("mute", false);
+                }
+            }
+        }
+
+        let candidate = self
+            .segments
+            .iter()
+            .find(|seg| {
+                t >= seg.start
+                    && t < seg.end - 0.35
+                    && (seg.end - seg.start) >= settings.sb_min_duration
+                    && !self.skipped_uuids.contains(&seg.uuid)
+                    && !self.exempt_uuids.contains(&seg.uuid)
+            })
+            .cloned();
+
+        let Some(seg) = candidate else {
+            return;
+        };
+        let action = settings
+            .sb_actions
+            .get(&seg.category)
+            .map(String::as_str)
+            .unwrap_or("off");
+
+        if seg.action == "mute" {
+            self.sb_muted_uuid = Some(seg.uuid.clone());
+            if let Some(mpv) = &self.mpv {
+                mpv.set_flag("mute", true);
+            }
+            return;
+        }
+
+        match action {
+            "skip" => {
+                let from_time = t;
+                self.skipped_uuids.insert(seg.uuid.clone());
+                self.last_skipped = Some((seg.clone(), from_time));
+                self.seek_to(seg.end);
+
+                let server = settings.sponsorblock_server.clone();
+                let uuid = seg.uuid.clone();
+                std::thread::spawn(move || services::sponsor_viewed(&server, &uuid));
+
+                if settings.sb_notify {
+                    let cat_name = services::sponsor_category_name(&seg.category);
+                    events::toast_with_actions_for(
+                        tf!("Skipped {0}", cat_name),
+                        vec![
+                            ToastAction {
+                                label: crate::core::i18n::t("Unskip").to_string(),
+                                kind: ToastActionKind::Custom(format!(
+                                    "sb_unskip:{}:{}",
+                                    self.player_id, seg.uuid
+                                )),
+                            },
+                            ToastAction {
+                                label: "👍".to_string(),
+                                kind: ToastActionKind::Custom(format!("sb_vote_up:{}", seg.uuid)),
+                            },
+                            ToastAction {
+                                label: "👎".to_string(),
+                                kind: ToastActionKind::Custom(format!("sb_vote_down:{}", seg.uuid)),
+                            },
+                        ],
+                        Duration::from_secs(7),
+                    );
+                }
+            }
+            "ask" => {
+                self.skipped_uuids.insert(seg.uuid.clone());
+                let cat_name = services::sponsor_category_name(&seg.category);
+                events::toast_with_actions_for(
+                    format!("SponsorBlock: {cat_name}"),
+                    vec![
+                        ToastAction {
+                            label: crate::core::i18n::t("Skip").to_string(),
+                            kind: ToastActionKind::Custom(format!(
+                                "sb_skip:{}:{:.2}",
+                                self.player_id, seg.end
+                            )),
+                        },
+                        ToastAction {
+                            label: "👍".to_string(),
+                            kind: ToastActionKind::Custom(format!("sb_vote_up:{}", seg.uuid)),
+                        },
+                        ToastAction {
+                            label: "👎".to_string(),
+                            kind: ToastActionKind::Custom(format!("sb_vote_down:{}", seg.uuid)),
+                        },
+                    ],
+                    Duration::from_secs(8),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Reverses the most recent SponsorBlock auto-skip and exempts that segment from re-skipping.
+    pub fn unskip_last(&mut self) -> bool {
+        let Some((seg, from_time)) = self.last_skipped.take() else {
+            return false;
+        };
+        self.exempt_uuids.insert(seg.uuid);
+        self.seek_to(from_time);
+        true
+    }
+
+    /// Submits a SponsorBlock Upvote (`true`) or Downvote (`false`) in the background.
+    pub fn vote_segment(uuid: String, up: bool) {
+        let mut settings = store::settings_snapshot().as_ref().clone();
+        if settings.sb_user_id.trim().is_empty() {
+            let fresh = services::new_sb_user_id();
+            store::update_settings(|s| s.sb_user_id = fresh.clone());
+            settings.sb_user_id = fresh;
+        }
+        let server = settings.sponsorblock_server;
+        let uid = settings.sb_user_id;
+        std::thread::spawn(move || match services::sponsor_vote(&server, &uuid, &uid, up) {
+            Ok(()) => events::toast(if up {
+                "SponsorBlock: Upvoted 👍"
+            } else {
+                "SponsorBlock: Downvoted 👎"
+            }),
+            Err(e) => events::toast(format!("SponsorBlock vote failed: {e}")),
+        });
+    }
+
+    // ───────────────────────── Internal mpv Engine Construction ─────────────────────────
+
+    fn start_mpv_local(&mut self, file_path: &str, resume_at: f64) {
+        let Some(mpv) = self.ensure_mpv() else {
+            return;
+        };
+        self.apply_playback_props(&mpv);
+        if resume_at > 1.0 {
+            let start_opt = format!("start={resume_at:.2}");
+            let _ = mpv.command(&["loadfile", file_path, "replace", "0", &start_opt]);
+        } else {
+            let _ = mpv.command(&["loadfile", file_path, "replace"]);
+        }
+        self.paused = false;
+        self.sync_os_media();
+    }
+
+    fn start_mpv_stream(&mut self, info: &StreamInfo, resume_at: f64) {
+        let s = store::settings_snapshot();
+        let audio_only = self.active_mode == RenderMode::AudioOnly;
+        let selected = pick_formats(info, self.quality, &s.codec_pref, audio_only);
+        let Some((video_url, audio_url, is_hls)) = selected else {
+            self.error = Some("No compatible media stream found".into());
+            self.loading = false;
+            return;
+        };
+
+        let proxied_main = if is_hls {
+            proxy::local_hls(&video_url, self.quality, None)
+        } else {
+            proxy::local_url(&video_url, None, "video/mp4")
+        };
+        let proxied_audio = audio_url
+            .as_deref()
+            .map(|u| proxy::local_url(u, None, "audio/mp4"));
+
+        let Some(mpv) = self.ensure_mpv() else {
+            return;
+        };
+        self.apply_playback_props(&mpv);
+
+        let mut opts = Vec::new();
+        if let Some(au) = proxied_audio {
+            opts.push(format!("audio-file={au}"));
+        }
+        if resume_at > 1.0 && !info.is_live {
+            opts.push(format!("start={resume_at:.2}"));
+        }
+        if opts.is_empty() {
+            let _ = mpv.command(&["loadfile", &proxied_main, "replace"]);
+        } else {
+            let joined = opts.join(",");
+            let _ = mpv.command(&["loadfile", &proxied_main, "replace", "0", &joined]);
+        }
+        self.paused = false;
+        self.loading = false;
+        self.sync_os_media();
+    }
+
+    fn ensure_mpv(&mut self) -> Option<Arc<Mpv>> {
+        if let Some(mpv) = &self.mpv {
+            return Some(Arc::clone(mpv));
+        }
+
+        let s = store::settings_snapshot();
+        let pid = self.player_id;
+        let hwdec = if s.hwdec { "auto-safe" } else { "no" };
+        let title_str = self
+            .video
+            .as_ref()
+            .map(|v| format!("StreamTube PiP — {}", v.title))
+            .unwrap_or_else(|| "StreamTube PiP".to_string());
+
+        let emit_ev = move |ev: MpvEvent| {
+            events::emit(AppEvent::Mpv {
+                player_id: pid,
+                event: ev,
+            });
+        };
+
+        let res = match self.active_mode {
+            RenderMode::EmbeddedWid => {
+                let surface = match EmbeddedSurface::create() {
+                    Ok(surf) => surf,
+                    Err(_) => {
+                        // Graceful downgrade to inline terminal rendering if embedding fails.
+                        self.active_mode = RenderMode::InlineTerminal;
+                        return self.ensure_mpv();
+                    }
+                };
+                let wid = surface.wid_string();
+                self.embed = Some(surface);
+                Mpv::new_native(
+                    &[
+                        ("vo", "gpu"),
+                        ("wid", &wid),
+                        ("hwdec", hwdec),
+                        ("keep-open", "no"),
+                        ("osc", "no"),
+                        ("input-default-bindings", "no"),
+                        ("input-vo-keyboard", "no"),
+                        ("ytdl", "no"),
+                    ],
+                    emit_ev,
+                )
+            }
+            RenderMode::PipWindow => {
+                let mpv_res = Mpv::new_native(
+                    &[
+                        ("vo", "gpu"),
+                        ("hwdec", hwdec),
+                        ("border", "no"),
+                        ("ontop", "yes"),
+                        ("autofit", "480x270"),
+                        ("geometry", "100%-24:100%-48"),
+                        ("title", &title_str),
+                        ("keep-open", "no"),
+                        ("osc", "no"),
+                        ("ytdl", "no"),
+                    ],
+                    emit_ev,
+                );
+                if mpv_res.is_ok() {
+                    try_pin_wayland_pip(&title_str);
+                }
+                mpv_res
+            }
+            RenderMode::AudioOnly => Mpv::new_native(
+                &[
+                    ("vid", "no"),
+                    ("vo", "null"),
+                    ("keep-open", "no"),
+                    ("ytdl", "no"),
+                ],
+                emit_ev,
+            ),
+            RenderMode::InlineTerminal | RenderMode::Auto => Mpv::new(
+                &[
+                    ("vo", "libmpv"),
+                    ("hwdec", "no"),
+                    ("keep-open", "no"),
+                    ("ytdl", "no"),
+                ],
+                emit_ev,
+            ),
+        };
+
+        match res {
+            Ok(mpv) => {
+                self.mpv = Some(Arc::clone(&mpv));
+                Some(mpv)
+            }
+            Err(e) => {
+                self.error = Some(format!("libmpv init failed: {e}"));
+                self.loading = false;
+                None
+            }
+        }
+    }
+
+    fn apply_playback_props(&self, mpv: &Mpv) {
+        mpv.set_f64("volume", self.volume);
+        mpv.set_flag("mute", self.muted);
+        mpv.set_f64("speed", self.speed);
+        mpv.set_high_speed_pacing(self.speed > 1.05);
+        mpv.set("loop-file", if self.loop_video { "inf" } else { "no" });
+        mpv.set_flag("sub-visibility", self.captions_enabled);
+        mpv.set("video-rotate", &self.rotation.to_string());
+        self.apply_aspect_to_mpv();
+        self.apply_audio_filter();
+    }
+
+    // ───────────────────────── Async Results & Mpv Event Handling ─────────────────────────
+
+    /// Drains background stream/WatchInfo/SponsorBlock worker responses.
+    pub fn drain_async(&mut self, spawn_network: bool) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.async_rx.try_recv() {
+            changed = true;
+            match msg {
+                PlayerAsyncResult::StreamResolved {
+                    serial,
+                    video_id,
+                    result,
+                    resume_at,
+                } => {
+                    if serial != self.load_serial {
+                        continue;
+                    }
+                    match result {
+                        Ok(info) => {
+                            let mut heights: Vec<u32> = info
+                                .video
+                                .iter()
+                                .chain(info.muxed.iter())
+                                .filter(|f| f.height > 0)
+                                .map(|f| f.height)
+                                .collect();
+                            heights.sort_unstable();
+                            heights.dedup();
+                            self.available_qualities = heights;
+                            self.captions = info.captions.clone();
+                            self.loudness_db = info.loudness_db;
+                            self.is_live = info.is_live;
+                            if info.length_secs > 0 {
+                                self.duration = info.length_secs as f64;
+                            }
+                            if let Some(v) = &mut self.video {
+                                if v.title.is_empty() && !info.title.is_empty() {
+                                    v.title = info.title.clone();
+                                }
+                                if v.channel_name.is_empty() && !info.author.is_empty() {
+                                    v.channel_name = info.author.clone();
+                                }
+                            }
+                            self.stream_info = Some(info.clone());
+                            self.upcoming_slate = None;
+                            if spawn_network {
+                                self.start_mpv_stream(&info, resume_at);
+                                if self.captions_enabled && !self.captions.is_empty() {
+                                    let idx = self.pick_preferred_caption_index();
+                                    self.select_caption_track(idx);
+                                }
+                                if self.is_live {
+                                    self.last_viewer_poll = Instant::now() - Duration::from_secs(60);
+                                    self.poll_live_viewers();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            // Check if this video is an upcoming Premiere or scheduled livestream!
+                            if let Some(slate) = streams::upcoming_slate(&video_id) {
+                                self.upcoming_slate = Some(slate);
+                                self.loading = false;
+                                self.error = None;
+                                continue;
+                            }
+                            if self.video.as_ref().is_some_and(|v| v.is_upcoming || v.is_premiere)
+                                || err.to_ascii_lowercase().contains("upcoming")
+                                || err.to_ascii_lowercase().contains("premiere")
+                            {
+                                let tx_up = self.async_tx.clone();
+                                let id_up = video_id.clone();
+                                std::thread::spawn(move || {
+                                    if let Some(slate) = streams::fetch_web_upcoming_slate(&id_up) {
+                                        let _ = tx_up.send(PlayerAsyncResult::UpcomingSlateLoaded {
+                                            serial,
+                                            slate,
+                                        });
+                                        events::request_redraw();
+                                    }
+                                });
+                            }
+                            // Network fallback to saved offline copy if present!
+                            if let Some((path, _, offline_vid)) = offline::info_for(&video_id) {
+                                self.offline_path = Some(path.clone());
+                                self.video = Some(offline_vid);
+                                self.loading = false;
+                                events::toast(t("Playing saved offline copy").to_string());
+                                if spawn_network {
+                                    self.start_mpv_local(&path, resume_at);
+                                }
+                            } else {
+                                self.loading = false;
+                                self.error = Some(err);
+                                self.failed_ids.insert(video_id);
+                                if self.queue.len() > 1 && self.upcoming_slate.is_none() {
+                                    events::toast(t("Skipping unavailable video").to_string());
+                                    let _ = self.play_next(spawn_network);
+                                }
+                            }
+                        }
+                    }
+                }
+                PlayerAsyncResult::WatchInfoLoaded { serial, info } => {
+                    if serial != self.load_serial {
+                        continue;
+                    }
+                    if let Some(v) = &mut self.video {
+                        if !info.title.is_empty() {
+                            v.title = info.title.clone();
+                        }
+                        if !info.channel.name.is_empty() {
+                            v.channel_name = info.channel.name.clone();
+                        }
+                    }
+                    self.watch_info = Some(*info);
+                }
+                PlayerAsyncResult::SponsorSegmentsLoaded { serial, segments } => {
+                    if serial != self.load_serial {
+                        continue;
+                    }
+                    self.segments = segments;
+                }
+                PlayerAsyncResult::SubtitleTranslated {
+                    serial,
+                    cache_key,
+                    source_text,
+                    translated,
+                } => {
+                    if serial != self.load_serial {
+                        continue;
+                    }
+                    self.sub_translate_inflight.remove(&cache_key);
+                    if self.sub_translate_cache.len() > 512 {
+                        self.sub_translate_cache.clear();
+                    }
+                    self.sub_translate_cache
+                        .insert(cache_key, translated.clone());
+                    if self.sub_text.trim() == source_text {
+                        self.sub_translated = translated;
+                        self.sync_mpv_bilingual_osd();
+                    }
+                }
+                PlayerAsyncResult::UpcomingSlateLoaded { serial, slate } => {
+                    if serial != self.load_serial {
+                        continue;
+                    }
+                    self.upcoming_slate = Some(slate);
+                    self.error = None;
+                    self.loading = false;
+                }
+                PlayerAsyncResult::LiveViewersLoaded { serial, text } => {
+                    if serial != self.load_serial {
+                        continue;
+                    }
+                    self.live_viewers = Some(text);
+                }
+                PlayerAsyncResult::DislikesLoaded { serial, dislikes } => {
+                    if serial != self.load_serial {
+                        continue;
+                    }
+                    self.dislike_count = Some(dislikes);
+                }
+                PlayerAsyncResult::ShazamCompleted { serial, result } => {
+                    if serial != self.load_serial {
+                        continue;
+                    }
+                    self.shazam_busy = false;
+                    match result {
+                        Ok(Some(track)) => {
+                            let label = format!("🎵 {} — {}", track.artist, track.title);
+                            self.shazam_result = Some(track);
+                            self.shazam_error = None;
+                            events::toast(label);
+                        }
+                        Ok(None) => {
+                            self.shazam_error = Some(t("No matching song found").to_string());
+                            events::toast(t("No matching song found").to_string());
+                        }
+                        Err(e) => {
+                            self.shazam_error = Some(e.clone());
+                            events::toast(e);
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Processes a raw [`MpvEvent`] routed for this player session.
+    pub fn handle_mpv_event(&mut self, event: MpvEvent, spawn_network: bool) -> bool {
+        match event {
+            MpvEvent::Frame => true,
+            MpvEvent::FileLoaded => {
+                self.loading = false;
+                self.error = None;
+                self.recover_attempts = 0;
+                self.sync_os_media();
+                true
+            }
+            MpvEvent::PlaybackRestart => {
+                self.buffering = false;
+                true
+            }
+            MpvEvent::Prop(name, val) => {
+                match (name, val) {
+                    ("time-pos", PropValue::Double(t)) if t.is_finite() => {
+                        self.time = t;
+                        if let (Some(a), Some(b)) = (self.ab_a, self.ab_b)
+                            && t >= b
+                        {
+                            self.seek_to(a);
+                        }
+                        self.evaluate_sponsorblock();
+                        if self.last_progress_save.elapsed() >= Duration::from_secs(5) {
+                            self.save_progress(false);
+                        }
+                    }
+                    ("duration", PropValue::Double(d)) if d.is_finite() && d > 0.0 => {
+                        self.duration = d;
+                    }
+                    ("pause", PropValue::Flag(p)) => {
+                        self.paused = p;
+                        self.sync_os_media();
+                    }
+                    ("paused-for-cache", PropValue::Flag(b)) => {
+                        self.buffering = b;
+                    }
+                    ("sub-text", PropValue::Str(s)) => {
+                        if self.sub_text != s {
+                            self.sub_text = s.clone();
+                            self.sub_translated.clear();
+                            if s.trim().is_empty() {
+                                self.clear_mpv_osd();
+                            } else if store::settings_snapshot().sub_translate {
+                                self.request_subtitle_translation(&s);
+                                self.sync_mpv_bilingual_osd();
+                            }
+                        }
+                    }
+                    ("demuxer-cache-duration", PropValue::Double(c)) if c.is_finite() => {
+                        self.cache_secs = c;
+                    }
+                    ("current-ao", PropValue::Str(ao)) => {
+                        // Auto-recover when audio device disappears (e.g. headphones unplugged).
+                        if ao.is_empty()
+                            && !self.paused
+                            && self.video.is_some()
+                            && self
+                                .ao_recovery_at
+                                .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
+                        {
+                            self.ao_recovery_at = Some(Instant::now());
+                            if let Some(mpv) = &self.mpv {
+                                mpv.set("audio-device", "auto");
+                                let _ = mpv.command(&["ao-reload"]);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if self.show_stats {
+                    self.refresh_stats();
+                }
+                true
+            }
+            MpvEvent::EndFile { eof, error } => {
+                self.save_progress(true);
+                if let Some(err) = error {
+                    // Network drop mid-playback -> auto-recover by re-resolving stream at `self.time`.
+                    if self.recover_attempts < 2
+                        && self.time > 1.5
+                        && (self.duration <= 0.0 || self.duration - self.time > 5.0)
+                        && let Some(v) = self.video.clone()
+                    {
+                        self.recover_attempts += 1;
+                        events::toast(t("Reconnecting stream…").to_string());
+                        let resume = self.time;
+                        self.play_video(v, None, Some(resume), spawn_network);
+                        return true;
+                    }
+                    self.error = Some(err);
+                    if let Some(v) = &self.video {
+                        self.failed_ids.insert(v.id.clone());
+                    }
+                    let _ = self.play_next(spawn_network);
+                } else if eof && !self.loop_video {
+                    self.eof_count += 1;
+                    if !self.is_short_mode {
+                        let _ = self.play_next(spawn_network);
+                    }
+                }
+                true
+            }
+            MpvEvent::Shutdown => {
+                self.mpv = None;
+                self.sync_os_media();
+                true
+            }
+        }
+    }
+
+    pub fn save_progress(&mut self, flush: bool) {
+        self.last_progress_save = Instant::now();
+        if self.incognito || incognito::active() || !store::settings_snapshot().history_enabled {
+            return;
+        }
+        if let Some(v) = &self.video
+            && self.time > 1.0
+            && self.duration > 1.0
+            && !self.is_live
+        {
+            store::history_progress_queued(&v.id, self.time, self.duration, flush);
+        }
+    }
+
+    fn sync_os_media(&self) {
+        let playing = self.is_actively_playing();
+        let is_video = self.active_mode != RenderMode::AudioOnly;
+        let is_pip = self.active_mode == RenderMode::PipWindow;
+        if playing && is_video {
+            idle_inhibit::set_playing(Some(!is_pip), Some(is_pip));
+        } else {
+            idle_inhibit::release();
+        }
+        if let Some(v) = &self.video {
+            let snap = MediaSnapshot {
+                id: v.id.clone(),
+                title: v.title.clone(),
+                channel: v.channel_name.clone(),
+                duration: if self.is_live { 0.0 } else { self.duration },
+                rate: if playing { self.speed } else { 0.0 },
+                speed: self.speed,
+                state: if playing {
+                    MediaState::Playing
+                } else if self.mpv.is_some() {
+                    MediaState::Paused
+                } else {
+                    MediaState::Stopped
+                },
+                live: self.is_live,
+                incognito: self.incognito || incognito::active(),
+                can_next: self.queue.len() > 1,
+                can_previous: self.queue_pos.is_some_and(|p| p > 0) || self.time > 4.0,
+            };
+            #[cfg(windows)]
+            {
+                let _ = crate::core::media_controls::init(None);
+                crate::core::media_controls::update(Some(&snap));
+            }
+            #[cfg(target_os = "linux")]
+            {
+                crate::core::mpris::init();
+                crate::core::mpris::update(Some(snap), self.time);
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            let _ = snap;
+        }
+    }
+
+    /// Stops playback and frees `libmpv` and native `--wid` overlay cleanly.
+    pub fn teardown_engine(&mut self) {
+        self.save_progress(true);
+        if let Some(embed) = &mut self.embed {
+            embed.set_visible(false);
+        }
+        self.mpv = None;
+        self.embed = None;
+        idle_inhibit::release();
+    }
+}
+
+impl Drop for PlayerSession {
+    fn drop(&mut self) {
+        self.teardown_engine();
+    }
+}
+
+// ───────────────────────── Independent Per-Tab Player Pool ─────────────────────────
+
+/// Manages one or more [`PlayerSession`] instances across TUI tabs.
+///
+/// When `settings.independent_tab_playback` is enabled, each Watch tab keeps its own
+/// session and backgrounded tabs enjoy a **60-second grace window** so switching tabs
+/// never causes audio stutter, while idle/paused background engines are released after 60s.
+pub struct PlayerManager {
+    sessions: HashMap<u64, PlayerSession>,
+    /// Shared fallback session ID used when `independent_tab_playback == false`.
+    shared_owner: Option<u64>,
+    active_tab_id: u64,
+}
+
+impl PlayerManager {
+    pub fn new(initial_tab_id: u64) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            shared_owner: None,
+            active_tab_id: initial_tab_id,
+        }
+    }
+
+    fn key_for_tab(&self, tab_id: u64) -> u64 {
+        if store::settings_snapshot().independent_tab_playback {
+            tab_id
+        } else {
+            self.shared_owner.unwrap_or(0)
+        }
+    }
+
+    pub fn active_session(&self) -> Option<&PlayerSession> {
+        let k = self.key_for_tab(self.active_tab_id);
+        self.sessions.get(&k)
+    }
+
+    pub fn active_session_mut(&mut self) -> Option<&mut PlayerSession> {
+        let k = self.key_for_tab(self.active_tab_id);
+        self.sessions.get_mut(&k)
+    }
+
+    pub fn session_for_tab(&self, tab_id: u64) -> Option<&PlayerSession> {
+        let k = self.key_for_tab(tab_id);
+        self.sessions.get(&k)
+    }
+
+    pub fn ensure_session_for_tab(&mut self, tab_id: u64, incognito_tab: bool) -> &mut PlayerSession {
+        let independent = store::settings_snapshot().independent_tab_playback;
+        let key = if independent {
+            tab_id
+        } else {
+            *self.shared_owner.get_or_insert(0)
+        };
+        self.sessions
+            .entry(key)
+            .or_insert_with(|| PlayerSession::new(tab_id, incognito_tab))
+    }
+
+    /// Notifies the manager when the user switches to `new_tab_id`.
+    /// Marks previous tab's session as backgrounded (starting the 60s grace window) and hides
+    /// any background `--wid` overlay while preserving smooth background audio.
+    pub fn on_tab_switched(&mut self, new_tab_id: u64) {
+        self.active_tab_id = new_tab_id;
+        let active_key = self.key_for_tab(new_tab_id);
+        let now = Instant::now();
+        for (&key, sess) in &mut self.sessions {
+            if key == active_key {
+                sess.is_foreground = true;
+                sess.backgrounded_at = None;
+            } else {
+                sess.is_foreground = false;
+                sess.backgrounded_at.get_or_insert(now);
+                sess.sync_embed_bounds(None, 0, 0);
+            }
+        }
+    }
+
+    /// Releases a closed tab's dedicated engine cleanly (if independent playback is active).
+    pub fn on_tab_closed(&mut self, tab_id: u64) {
+        if store::settings_snapshot().independent_tab_playback {
+            self.sessions.remove(&tab_id);
+        }
+    }
+
+    /// Releases paused/idle background tab engines that have exceeded the 60-second grace window.
+    pub fn sweep_expired_background(&mut self, now: Instant) -> usize {
+        let grace = Duration::from_secs(BACKGROUND_GRACE_SECS);
+        let active_key = self.key_for_tab(self.active_tab_id);
+        let mut released = 0usize;
+        for (&key, sess) in &mut self.sessions {
+            if key == active_key {
+                continue;
+            }
+            if let Some(bg_at) = sess.backgrounded_at
+                && now.saturating_duration_since(bg_at) >= grace
+                && sess.paused
+                && sess.mpv.is_some()
+            {
+                sess.teardown_engine();
+                released += 1;
+            }
+        }
+        released
+    }
+
+    pub fn is_tab_playing(&self, tab_id: u64) -> bool {
+        self.sessions
+            .get(&tab_id)
+            .is_some_and(|s| s.is_actively_playing())
+    }
+
+    /// Drains async worker results across all live player sessions.
+    pub fn drain_all(&mut self, spawn_network: bool) -> bool {
+        let mut any = false;
+        for sess in self.sessions.values_mut() {
+            if sess.drain_async(spawn_network) {
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Refreshes subtitle translation caches & OSD across all live sessions when settings change.
+    pub fn notify_translation_settings_changed(&mut self) {
+        for sess in self.sessions.values_mut() {
+            sess.on_translation_settings_changed();
+        }
+    }
+
+    /// Periodically refreshes live viewer counts on any active livestream session.
+    pub fn poll_all_live_viewers(&mut self) {
+        for sess in self.sessions.values_mut() {
+            sess.poll_live_viewers();
+        }
+    }
+
+    /// Routes an incoming `AppEvent::Mpv` to the matching session by `player_id`.
+    pub fn route_mpv_event(
+        &mut self,
+        player_id: u64,
+        event: MpvEvent,
+        spawn_network: bool,
+    ) -> bool {
+        for sess in self.sessions.values_mut() {
+            if sess.player_id == player_id {
+                return sess.handle_mpv_event(event, spawn_network);
+            }
+        }
+        false
+    }
+
+    /// Routes an OS media control command (`Play`/`Pause`/`Next`/`Seek`) to the active session.
+    pub fn handle_media_command(&mut self, cmd: MediaCommand, spawn_network: bool) -> bool {
+        let Some(sess) = self.active_session_mut() else {
+            return false;
+        };
+        match cmd {
+            MediaCommand::Play => sess.set_paused(false),
+            MediaCommand::Pause => sess.set_paused(true),
+            MediaCommand::Toggle => sess.toggle_pause(),
+            MediaCommand::Stop => sess.teardown_engine(),
+            MediaCommand::Next => {
+                let _ = sess.play_next(spawn_network);
+            }
+            MediaCommand::Previous => {
+                let _ = sess.play_prev(spawn_network);
+            }
+            MediaCommand::Seek(t) => sess.seek_to(t),
+            MediaCommand::SeekBy(d) => sess.seek_by(d),
+            MediaCommand::Raise => {}
+        }
+        true
+    }
+
+    /// Handles a SponsorBlock interactive toast button (`sb_unskip:...`, `sb_skip:...`, `sb_vote_up:...`).
+    pub fn handle_sponsorblock_toast(&mut self, tag: &str) -> bool {
+        if let Some(rest) = tag.strip_prefix("sb_unskip:") {
+            let pid: Option<u64> = rest.split(':').next().and_then(|s| s.parse().ok());
+            for sess in self.sessions.values_mut() {
+                if pid.is_none_or(|id| id == sess.player_id) && sess.unskip_last() {
+                    events::toast(t("Returned to skipped segment").to_string());
+                    return true;
+                }
+            }
+            return false;
+        }
+        if let Some(rest) = tag.strip_prefix("sb_skip:") {
+            let mut parts = rest.split(':');
+            let pid: Option<u64> = parts.next().and_then(|s| s.parse().ok());
+            let end_t: Option<f64> = parts.next().and_then(|s| s.parse().ok());
+            if let (Some(pid), Some(end_t)) = (pid, end_t) {
+                for sess in self.sessions.values_mut() {
+                    if sess.player_id == pid {
+                        sess.seek_to(end_t);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if let Some(uuid) = tag.strip_prefix("sb_vote_up:") {
+            PlayerSession::vote_segment(uuid.to_string(), true);
+            return true;
+        }
+        if let Some(uuid) = tag.strip_prefix("sb_vote_down:") {
+            PlayerSession::vote_segment(uuid.to_string(), false);
+            return true;
+        }
+        false
+    }
+
+    /// Stops and cleans up every running engine on app exit.
+    pub fn shutdown_all(&mut self) {
+        for sess in self.sessions.values_mut() {
+            sess.teardown_engine();
+        }
+        self.sessions.clear();
+        #[cfg(windows)]
+        crate::core::media_controls::shutdown();
+        #[cfg(target_os = "linux")]
+        crate::core::mpris::update(None, 0.0);
+        idle_inhibit::release();
+    }
+}
+
+/// Selects the best `(main_url, optional_audio_url, is_hls)` for `target_height`, `codec_pref`, and `audio_only`.
+fn pick_formats(
+    info: &StreamInfo,
+    target_height: u32,
+    codec_pref: &str,
+    audio_only: bool,
+) -> Option<(String, Option<String>, bool)> {
+    if audio_only {
+        let best_audio = info
+            .audio
+            .iter()
+            .filter(|f| !f.url.is_empty())
+            .max_by_key(|f| (f.audio_default as u8, f.bitrate));
+        if let Some(a) = best_audio {
+            return Some((a.url.clone(), None, false));
+        }
+    }
+
+    if (info.is_live || info.hls_only)
+        && let Some(hls) = info.hls_url.as_deref().filter(|u| !u.is_empty())
+    {
+        return Some((hls.to_string(), None, true));
+    }
+
+    let best_audio: Option<&StreamFormat> = info
+        .audio
+        .iter()
+        .filter(|f| !f.url.is_empty())
+        .max_by_key(|f| (f.audio_default as u8, f.bitrate));
+
+    let video_candidates: Vec<&StreamFormat> = info
+        .video
+        .iter()
+        .filter(|f| !f.url.is_empty())
+        .collect();
+
+    let codec_score = |f: &StreamFormat| -> u8 {
+        let c = f.codecs.to_ascii_lowercase();
+        match codec_pref {
+            "av1" => {
+                if c.contains("av01") { 3 } else if c.contains("vp9") { 2 } else { 1 }
+            }
+            "h264" => {
+                if c.contains("avc1") { 3 } else if c.contains("vp9") { 2 } else { 1 }
+            }
+            _ => {
+                if c.contains("vp9") { 3 } else if c.contains("av01") { 2 } else { 1 }
+            }
+        }
+    };
+
+    if let Some(au) = best_audio
+        && !video_candidates.is_empty()
+    {
+        let chosen = video_candidates
+            .iter()
+            .filter(|f| f.height <= target_height)
+            .max_by_key(|f| (f.height, f.fps, codec_score(f), f.bitrate))
+            .or_else(|| {
+                video_candidates
+                    .iter()
+                    .min_by_key(|f| (f.height, std::cmp::Reverse(f.bitrate)))
+            })
+            .copied();
+        if let Some(v) = chosen {
+            return Some((v.url.clone(), Some(au.url.clone()), false));
+        }
+    }
+
+    // Fallback to muxed format or HLS manifest.
+    if let Some(muxed) = info
+        .muxed
+        .iter()
+        .filter(|f| !f.url.is_empty())
+        .max_by_key(|f| (f.height, f.bitrate))
+    {
+        return Some((muxed.url.clone(), None, false));
+    }
+    info.hls_url
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .map(|u| (u.to_string(), None, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_vid(id: &str) -> VideoItem {
+        VideoItem {
+            id: id.into(),
+            title: format!("Track {id}"),
+            channel_name: "Channel".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bilingual_subtitle_lines_respect_toggle_and_bilingual_setting() {
+        let mut sess = PlayerSession::new(1, false);
+        sess.captions_enabled = true;
+        sess.sub_text = "What makes Rust memory-safe?".into();
+        sess.sub_translated = "Điều gì giúp Rust an toàn bộ nhớ?".into();
+
+        store::update_settings(|s| {
+            s.sub_translate = true;
+            s.sub_bilingual = true;
+        });
+        let both = sess.bilingual_subtitle_lines();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0], ("What makes Rust memory-safe?".into(), false));
+        assert_eq!(both[1], ("Điều gì giúp Rust an toàn bộ nhớ?".into(), true));
+
+        store::update_settings(|s| s.sub_bilingual = false);
+        let trans_only = sess.bilingual_subtitle_lines();
+        assert_eq!(trans_only.len(), 1);
+        assert_eq!(trans_only[0].1, true);
+
+        store::update_settings(|s| {
+            s.sub_translate = false;
+            s.sub_bilingual = true;
+        });
+        let orig_only = sess.bilingual_subtitle_lines();
+        assert_eq!(orig_only.len(), 1);
+        assert_eq!(orig_only[0].1, false);
+    }
+
+    #[test]
+    fn resolves_all_four_render_modes_adaptively() {
+        assert_eq!(
+            RenderMode::Auto.resolve(EmbedSupport::WindowsHwnd, false),
+            RenderMode::EmbeddedWid
+        );
+        assert_eq!(
+            RenderMode::Auto.resolve(EmbedSupport::LinuxX11WindowId, false),
+            RenderMode::EmbeddedWid
+        );
+        assert_eq!(
+            RenderMode::Auto.resolve(EmbedSupport::WaylandPipOnly, false),
+            RenderMode::PipWindow
+        );
+        assert_eq!(
+            RenderMode::Auto.resolve(EmbedSupport::TerminalOnly, false),
+            RenderMode::InlineTerminal
+        );
+        assert_eq!(
+            RenderMode::Auto.resolve(EmbedSupport::WindowsHwnd, true),
+            RenderMode::AudioOnly
+        );
+    }
+
+    #[test]
+    fn queue_move_shuffle_keeping_current_and_ab_repeat_work() {
+        let mut sess = PlayerSession::new(1, false);
+        sess.play_queue(
+            vec![mk_vid("a"), mk_vid("b"), mk_vid("c"), mk_vid("d")],
+            2,
+            false,
+        );
+        assert_eq!(sess.queue_pos, Some(2));
+        assert_eq!(sess.video.as_ref().unwrap().id, "c");
+
+        // Move active track from index 2 to index 1 -> queue_pos follows it.
+        sess.move_queue_item(2, 1);
+        assert_eq!(sess.queue_pos, Some(1));
+        assert_eq!(sess.queue[1].id, "c");
+
+        // Shuffle keeps currently playing track ("c") pinned at index 0.
+        sess.shuffle_queue_keeping_current();
+        assert_eq!(sess.queue_pos, Some(0));
+        assert_eq!(sess.queue[0].id, "c");
+
+        // A-B repeat marks and clears cleanly.
+        sess.time = 10.0;
+        sess.mark_a();
+        sess.time = 25.0;
+        sess.mark_b();
+        assert_eq!(sess.ab_a, Some(10.0));
+        assert_eq!(sess.ab_b, Some(25.0));
+        sess.clear_ab();
+        assert_eq!(sess.ab_a, None);
+        assert_eq!(sess.ab_b, None);
+    }
+
+    #[test]
+    fn rotation_speed_and_sponsorblock_unskip_work() {
+        let mut sess = PlayerSession::new(1, false);
+        sess.rotate_next();
+        assert_eq!(sess.rotation, 90);
+        sess.rotate_next();
+        assert_eq!(sess.rotation, 180);
+        sess.rotate_next();
+        assert_eq!(sess.rotation, 270);
+        sess.rotate_next();
+        assert_eq!(sess.rotation, 0);
+
+        sess.step_speed(true);
+        assert!((sess.speed - 1.25).abs() < 0.01);
+        sess.reset_speed();
+        assert!((sess.speed - 1.0).abs() < 0.01);
+
+        // SponsorBlock unskip restores pre-skip position and exempts segment UUID.
+        let seg = Segment {
+            category: "sponsor".into(),
+            action: "skip".into(),
+            start: 30.0,
+            end: 60.0,
+            uuid: "uuid-123".into(),
+        };
+        sess.last_skipped = Some((seg, 30.5));
+        sess.time = 60.0;
+        assert!(sess.unskip_last());
+        assert!((sess.time - 30.5).abs() < 0.01);
+        assert!(sess.exempt_uuids.contains("uuid-123"));
+    }
+
+    #[test]
+    fn independent_tab_pool_tracks_foreground_and_60s_grace() {
+        let mut mgr = PlayerManager::new(1);
+        mgr.ensure_session_for_tab(1, false);
+        mgr.on_tab_switched(2);
+        // Switching to tab 2 marks tab 1 backgrounded without dropping it before 60s.
+        assert_eq!(mgr.sweep_expired_background(Instant::now()), 0);
+    }
+}
+

@@ -1,0 +1,41 @@
+# Maintainer: HuynhBioPatch <https://github.com/HuynhBioPatch/StreamTube-CLI>
+pkgname=streamtube-cli
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Full-featured YouTube TUI & CLI client in Rust (stube)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/HuynhBioPatch/StreamTube-CLI"
+license=('GPL-3.0-only')
+depends=('mpv' 'dbus' 'libx11')
+makedepends=('cargo' 'pkgconf')
+optdepends=(
+  'yt-dlp: download videos above 360p and multi-audio tracks'
+  'ffmpeg: muxing 1080p+/4K downloads and Shazam v2 music recognition'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "StreamTube-CLI-$pkgver"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "StreamTube-CLI-$pkgver"
+  cargo build --release --frozen --bins
+}
+
+check() {
+  cd "StreamTube-CLI-$pkgver"
+  cargo test --frozen
+}
+
+package() {
+  cd "StreamTube-CLI-$pkgver"
+  install -Dm755 target/release/streamtube-cli "$pkgdir/usr/bin/streamtube-cli"
+  install -Dm755 target/release/stube "$pkgdir/usr/bin/stube"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 README.en.md "$pkgdir/usr/share/doc/$pkgname/README.en.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
+

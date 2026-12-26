@@ -1,0 +1,87 @@
+[package]
+name = "streamtube-cli"
+version = "0.1.0"
+edition = "2024"
+description = "StreamTube-CLI (stube): Full-featured YouTube TUI & CLI client in Rust, inheriting the core engine of Stream-Tube-Desktop"
+license = "GPL-3.0-only"
+default-run = "streamtube-cli"
+
+[lib]
+name = "streamtube_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "streamtube-cli"
+path = "src/main.rs"
+
+[[bin]]
+name = "stube"
+path = "src/bin/stube.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
+crossterm = "0.28"
+ratatui = "0.29"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+ratatui-image = { version = "8", default-features = false, features = ["crossterm"] }
+qrcode = { version = "0.14", default-features = false }
+unicode-width = "0.2"
+unicode-bidi = "0.3"
+arboard = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json", "socks-proxy"] }
+url = "2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+sha2 = "0.11"
+sha1 = "0.11"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+dirs = "6"
+if-addrs = { version = "0.15", features = ["link-local"] }
+libloading = "0.9"
+futures = "0.3"
+unicode-linebreak = "0.1"
+unicode-segmentation = "1"
+rand = "0.9"
+open = "5"
+# QuickJS, to solve the JavaScript challenges in YouTube stream URLs when no
+# Deno or Node.js is installed; see src/core/api/jsc.rs
+rquickjs = "0.14"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Media",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+x11rb = { version = "0.13", features = ["screensaver"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+

@@ -1,0 +1,13 @@
+/target
+Cargo.lock
+.vs/
+*.pdb
+*.log
+streamtube-cli.portable
+streamtube.portable
+portable.txt
+config/
+offline/
+third_party/mpv/*.dll
+third_party/vulkan/*.dll
+

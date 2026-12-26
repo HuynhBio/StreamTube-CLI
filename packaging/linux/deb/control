@@ -1,0 +1,14 @@
+Package: streamtube-cli
+Version: @VERSION@
+Section: video
+Priority: optional
+Architecture: amd64
+Depends: libc6, libmpv2 | libmpv1, libdbus-1-3, libx11-6
+Recommends: yt-dlp, ffmpeg
+Maintainer: HuynhBioPatch <https://github.com/HuynhBioPatch/StreamTube-CLI>
+Description: Full-featured YouTube TUI & CLI client in Rust (stube)
+ StreamTube-CLI (stube) brings 100% of Stream-Tube-Desktop's features to the
+ terminal with native X11/Alacritty wid 4K60 embedding, Wayland PiP, Unicode
+ Sextant 2x3 rendering, SponsorBlock, bilingual subtitle translation, Live
+ Chat, Shorts, Shazam v2 music ID, Offline Library, and JSON CLI scripting.
+

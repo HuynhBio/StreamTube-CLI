@@ -253,58 +253,58 @@ Ngoài giao diện TUI, người dùng có thể thao tác siêu tốc từ dòn
 ## 8. Lộ Trình Triển Khai Chi Tiết (8 Giai Đoạn)
 
 ### Giai đoạn 1: Khởi tạo Dự án & Tách Lõi `core` Không Phụ Thuộc GPUI
-- [ ] Khởi tạo `Cargo.toml` tại `F:\Git\StreamTube-CLI` và `build.rs` (tự động nạp/tải `libmpv-2.dll` & `vulkan-1.dll` trên Windows; liên kết động `libmpv.so.2` trên Linux).
-- [ ] Chuyển toàn bộ các module backend (`api/*`, `store.rs`, `feed.rs`, `recommend.rs`, `ai_detect.rs`, `import.rs`, `incognito.rs`, `i18n.rs`, `locale.rs`, `shortcuts.rs`, `lan_cast.rs`) sang `src/core/` và thay thế mọi tham chiếu GPUI (`SharedString`, `Rgba`, `Pixels`, `cx.spawn`) bằng kiểu Rust chuẩn + `EventBus`.
-- [ ] Đảm bảo chế độ Portable (`streamtube-cli.portable`) và khả năng đọc chung/tương thích định dạng cơ sở dữ liệu SQLite với bản Desktop.
-- [ ] **Nghiệm thu GĐ 1**: Toàn bộ >250 bài kiểm thử đơn vị của tầng backend biên dịch sạch và vượt qua 100% với **0 phụ thuộc GUI**.
+- [x] Khởi tạo `Cargo.toml` tại `F:\Git\StreamTube-CLI` và `build.rs` (tự động nạp/tải `libmpv-2.dll` & `vulkan-1.dll` trên Windows; liên kết động `libmpv.so.2` trên Linux).
+- [x] Chuyển toàn bộ các module backend (`api/*`, `store.rs`, `feed.rs`, `recommend.rs`, `ai_detect.rs`, `import.rs`, `incognito.rs`, `i18n.rs`, `locale.rs`, `shortcuts.rs`, `lan_cast.rs`) sang `src/core/` và thay thế mọi tham chiếu GPUI (`SharedString`, `Rgba`, `Pixels`, `cx.spawn`) bằng kiểu Rust chuẩn + `EventBus`.
+- [x] Đảm bảo chế độ Portable (`streamtube-cli.portable`) và khả năng đọc chung/tương thích định dạng cơ sở dữ liệu SQLite với bản Desktop.
+- [x] **Nghiệm thu GĐ 1**: Toàn bộ >250 bài kiểm thử đơn vị của tầng backend biên dịch sạch và vượt qua 100% với **0 phụ thuộc GUI**.
 
 ### Giai đoạn 2: Xây dựng Giao diện CLI Dòng Lệnh & Đầu Ra `--json`
-- [ ] Tích hợp `clap` v4 với hệ thống lệnh con (`search`, `watch`, `listen`, `shorts`, `subs`, `channel`, `playlist`, `dl`, `offline`, `music-id`, `translate`, `cast`, `auth`, `import`, `export`, `config`).
-- [ ] Xây dựng bộ kết xuất bảng ANSI cho terminal và chế độ `--json` chuẩn hóa cho scripting / `fzf`.
-- [ ] Tích hợp phát trực tiếp từ CLI (`stube watch <url>` và `stube listen <url>`) với điều khiển phím ngay trên dòng trạng thái terminal + MPRIS (Linux) & Windows SMTC + `idle_inhibit`.
-- [ ] **Nghiệm thu GĐ 2**: Có thể tìm kiếm, nghe nhạc, xem video, tải xuống, dịch thuật và nhận diện nhạc Shazam hoàn chỉnh từ dòng lệnh trên cả Windows PowerShell và Linux Bash/Zsh.
+- [x] Tích hợp `clap` v4 với hệ thống lệnh con (`search`, `watch`, `listen`, `shorts`, `subs`, `channel`, `playlist`, `dl`, `offline`, `music-id`, `translate`, `cast`, `auth`, `import`, `export`, `config`).
+- [x] Xây dựng bộ kết xuất bảng ANSI cho terminal và chế độ `--json` chuẩn hóa cho scripting / `fzf`.
+- [x] Tích hợp phát trực tiếp từ CLI (`stube watch <url>` và `stube listen <url>`) với điều khiển phím ngay trên dòng trạng thái terminal + MPRIS (Linux) & Windows SMTC + `idle_inhibit`.
+- [x] **Nghiệm thu GĐ 2**: Có thể tìm kiếm, nghe nhạc, xem video, tải xuống, dịch thuật và nhận diện nhạc Shazam hoàn chỉnh từ dòng lệnh trên cả Windows PowerShell và Linux Bash/Zsh.
 
 ### Giai đoạn 3: Khung Sườn TUI, Đa Tab, Chủ Đề & Hiển Thị Ảnh Terminal (Kể Cả Alacritty)
-- [ ] Xây dựng vòng lặp sự kiện `ratatui` + `crossterm` (0% CPU khi nhàn rỗi, Panic Hook an toàn, hỗ trợ đầy đủ bàn phím + chuột).
-- [ ] Xây dựng khung giao diện chính: Thanh trên cùng co giãn thông minh, hộp tìm kiếm kèm gợi ý trực tiếp, **Thanh Đa Tab** (giữ thứ tự mở ngầm, ghim tab, Tab ẩn danh), Thanh bên (thu gọn có chú giải / mở rộng / ngăn kéo trượt), hệ thống Toast có nút hành động và Menu ngữ cảnh chuột phải.
-- [ ] Xây dựng `sextant.rs` (bộ kết xuất **Unicode 13 Sextant `2×3` & Quadrant `2×2` TrueColor** chuyên dụng cho **Alacritty**) tích hợp cùng `image_pool.rs` (tự động nhận diện Kitty / Sixel / iTerm2 / Sextant `2×3` / Half-block `1×2`).
-- [ ] Tích hợp hệ thống Chủ đề (Tối, Sáng, Đen OLED + 7 màu nhấn) và đồng bộ đầy đủ 16 ngôn ngữ.
-- [ ] **Nghiệm thu GĐ 3**: Mở `stube` lên giao diện TUI mượt mà, chuyển tab, tìm kiếm có gợi ý, hiển thị rõ ảnh thumbnail ngay trên **cả Alacritty**, Windows Terminal và Kitty/WezTerm.
+- [x] Xây dựng vòng lặp sự kiện `ratatui` + `crossterm` (0% CPU khi nhàn rỗi, Panic Hook an toàn, hỗ trợ đầy đủ bàn phím + chuột).
+- [x] Xây dựng khung giao diện chính: Thanh trên cùng co giãn thông minh, hộp tìm kiếm kèm gợi ý trực tiếp, **Thanh Đa Tab** (giữ thứ tự mở ngầm, ghim tab, Tab ẩn danh), Thanh bên (thu gọn có chú giải / mở rộng / ngăn kéo trượt), hệ thống Toast có nút hành động và Menu ngữ cảnh chuột phải.
+- [x] Xây dựng `sextant.rs` (bộ kết xuất **Unicode 13 Sextant `2×3` & Quadrant `2×2` TrueColor** chuyên dụng cho **Alacritty**) tích hợp cùng `image_pool.rs` (tự động nhận diện Kitty / Sixel / iTerm2 / Sextant `2×3` / Half-block `1×2`).
+- [x] Tích hợp hệ thống Chủ đề (Tối, Sáng, Đen OLED + 7 màu nhấn) và đồng bộ đầy đủ 16 ngôn ngữ.
+- [x] **Nghiệm thu GĐ 3**: Mở `stube` lên giao diện TUI mượt mà, chuyển tab, tìm kiếm có gợi ý, hiển thị rõ ảnh thumbnail ngay trên **cả Alacritty**, Windows Terminal và Kitty/WezTerm.
 
 ### Giai đoạn 4: Các Trang Duyệt Nội Dung, Kênh Đăng Ký Thông Minh & Danh Sách Phát
-- [ ] Hoàn thiện `HomePage` (chip Tất cả, Mới tải lên, Khám phá, gợi ý cục bộ, khử trùng lặp, cuộn ảo hóa mượt).
-- [ ] Hoàn thiện `SearchPage` kèm thanh bộ lọc đầy đủ (sắp xếp, thời gian, loại, thời lượng, 4K, HDR, Live, Phụ đề...).
-- [ ] Hoàn thiện `SubscriptionsPage` & `ChannelPage` (Kênh yêu thích đã ghim, tách tab **Đang trực tiếp** & **Sắp phát/Công chiếu** kèm đếm ngược múi giờ máy, lọc kênh lâu không đăng, quét & hủy đăng ký hàng loạt kênh chết, tìm kiếm trong kênh).
-- [ ] Hoàn thiện `PlaylistPage` và `LibraryPage` (Lịch sử xem có tìm kiếm/xóa, Watch Later, Favorites, danh sách phát YouTube đồng bộ tài khoản).
-- [ ] **Nghiệm thu GĐ 4**: Trải nghiệm duyệt, lọc và quản lý kênh trong TUI đạt 100% tính năng so với bản Desktop.
+- [x] Hoàn thiện `HomePage` (chip Tất cả, Mới tải lên, Khám phá, gợi ý cục bộ, khử trùng lặp, cuộn ảo hóa mượt).
+- [x] Hoàn thiện `SearchPage` kèm thanh bộ lọc đầy đủ (sắp xếp, thời gian, loại, thời lượng, 4K, HDR, Live, Phụ đề...).
+- [x] Hoàn thiện `SubscriptionsPage` & `ChannelPage` (Kênh yêu thích đã ghim, tách tab **Đang trực tiếp** & **Sắp phát/Công chiếu** kèm đếm ngược múi giờ máy, lọc kênh lâu không đăng, quét & hủy đăng ký hàng loạt kênh chết, tìm kiếm trong kênh).
+- [x] Hoàn thiện `PlaylistPage` và `LibraryPage` (Lịch sử xem có tìm kiếm/xóa, Watch Later, Favorites, danh sách phát YouTube đồng bộ tài khoản).
+- [x] **Nghiệm thu GĐ 4**: Trải nghiệm duyệt, lọc và quản lý kênh trong TUI đạt 100% tính năng so với bản Desktop.
 
 ### Giai đoạn 5: Trình Phát Video Đầy Đủ (Nhúng `wid` Cho Alacritty + Cửa Sổ PiP + Video Nội Tuyến + Mini-Player)
-- [ ] Xây dựng `video_embed.rs`: nhúng khung `libmpv --wid` không viền khớp chính xác tọa độ pixel của ô khung TUI bên trong cửa sổ **Alacritty** trên Windows (`HWND` + `WS_EX_NOACTIVATE` giữ nguyên phím cho TUI) và Linux X11 (`$WINDOWID` subwindow), tự co giãn theo sự kiện resize/cuộn trang.
-- [ ] Kết nối `Player` controller vào TUI hỗ trợ chuyển nóng giữa **4 chế độ hiển thị** (Nhúng `wid` 4K60 trong khung Terminal, Cửa sổ nổi PiP đồng bộ phím 2 chiều cho Wayland/đa màn hình, Video nội tuyến Kitty/Sixel/Sextant `2×3`, và Thuần Âm thanh / Music Mode).
-- [ ] Hoàn thiện trang `WatchPage` trong TUI: thanh tiến trình + **Heatmap** ASCII/Braille, danh sách Chương, Hàng đợi (kéo/di chuyển, trộn bài giữ bài đang phát ở đầu, tự bỏ qua video lỗi, xóa video đã xem), lặp A-B, xoay video, cắt viền đen, EQ + chuẩn hóa âm lượng, và bảng `Stats for nerds`.
-- [ ] Triển khai **Mini-player tự động ngay trong Terminal** khi người dùng cuộn xuống phần mô tả/bình luận (hoạt động cho cả khung nhúng `wid` trên Alacritty lẫn khung video nội tuyến!), và tích hợp thông báo tương tác **SponsorBlock** (`Unskip`, `Upvote`, `Downvote`).
-- [ ] Tích hợp phát độc lập trên từng Tab (kèm thời gian chờ 60 giây giữ âm thanh không khựng khi chuyển tab) và tự khôi phục khi rớt mạng/đổi tai nghe.
-- [ ] **Nghiệm thu GĐ 5**: Xem video 4K60 sắc nét nằm gọn ngay trong Alacritty (Windows/X11), PiP mượt trên Wayland, hoặc xem thuần ký tự Sextant `2×3` ở tốc độ 1x–4x đầy đủ điều khiển nâng cao.
+- [x] Xây dựng `video_embed.rs`: nhúng khung `libmpv --wid` không viền khớp chính xác tọa độ pixel của ô khung TUI bên trong cửa sổ **Alacritty** trên Windows (`HWND` + `WS_EX_NOACTIVATE` giữ nguyên phím cho TUI) và Linux X11 (`$WINDOWID` subwindow), tự co giãn theo sự kiện resize/cuộn trang.
+- [x] Kết nối `Player` controller vào TUI hỗ trợ chuyển nóng giữa **4 chế độ hiển thị** (Nhúng `wid` 4K60 trong khung Terminal, Cửa sổ nổi PiP đồng bộ phím 2 chiều cho Wayland/đa màn hình, Video nội tuyến Kitty/Sixel/Sextant `2×3`, và Thuần Âm thanh / Music Mode).
+- [x] Hoàn thiện trang `WatchPage` trong TUI: thanh tiến trình + **Heatmap** ASCII/Braille, danh sách Chương, Hàng đợi (kéo/di chuyển, trộn bài giữ bài đang phát ở đầu, tự bỏ qua video lỗi, xóa video đã xem), lặp A-B, xoay video, cắt viền đen, EQ + chuẩn hóa âm lượng, và bảng `Stats for nerds`.
+- [x] Triển khai **Mini-player tự động ngay trong Terminal** khi người dùng cuộn xuống phần mô tả/bình luận (hoạt động cho cả khung nhúng `wid` trên Alacritty lẫn khung video nội tuyến!), và tích hợp thông báo tương tác **SponsorBlock** (`Unskip`, `Upvote`, `Downvote`).
+- [x] Tích hợp phát độc lập trên từng Tab (kèm thời gian chờ 60 giây giữ âm thanh không khựng khi chuyển tab) và tự khôi phục khi rớt mạng/đổi tai nghe.
+- [x] **Nghiệm thu GĐ 5**: Xem video 4K60 sắc nét nằm gọn ngay trong Alacritty (Windows/X11), PiP mượt trên Wayland, hoặc xem thuần ký tự Sextant `2×3` ở tốc độ 1x–4x đầy đủ điều khiển nâng cao.
 
 ### Giai đoạn 6: Phụ Đề Song Ngữ, Dịch Thuật, Bình Luận, Live Chat, Shorts & Shazam Music ID
-- [ ] Tích hợp **Dịch phụ đề thời gian thực & Song ngữ** (vẽ khung phụ đề song ngữ căn lề chuẩn trong khung video nội tuyến VÀ đồng bộ OSD cho cửa sổ `mpv` rời), kèm menu Dịch nhanh `🌐` trên thanh đỉnh.
-- [ ] Hoàn thiện khu vực **Bình luận ảo hóa** (>1.000 bình luận vẫn cuộn tức thì, hỗ trợ Hàng đầu / Mới nhất / **Theo mốc thời gian - Timed**, dịch từng bình luận, đăng bình luận/trả lời/thả thích) và mô tả tương tác (mở link an toàn, nhảy timestamp).
-- [ ] Hoàn thiện khung **Live Chat** thời gian thực (Top/All chat, gửi tin nhắn, dịch tự động theo lô hoặc từng tin) và màn hình chờ Công chiếu.
-- [ ] Hoàn thiện trang **Shorts** trong Terminal (khung dọc, preload 5 Shorts vào RAM, tự lướt, giữ ngữ cảnh Shorts của kênh, khung bình luận cạnh bên).
-- [ ] Tích hợp thẻ *Nhạc trong video này* + nút **Nhận diện nhạc Shazam v2** và hộp thoại **LAN Cast** kèm mã QR Unicode.
-- [ ] **Nghiệm thu GĐ 6**: Mọi tính năng tương tác cộng đồng, dịch thuật đa luồng, Shorts và nhận diện nhạc hoạt động trọn vẹn.
+- [x] Tích hợp **Dịch phụ đề thời gian thực & Song ngữ** (vẽ khung phụ đề song ngữ căn lề chuẩn trong khung video nội tuyến VÀ đồng bộ OSD cho cửa sổ `mpv` rời), kèm menu Dịch nhanh `🌐` trên thanh đỉnh.
+- [x] Hoàn thiện khu vực **Bình luận ảo hóa** (>1.000 bình luận vẫn cuộn tức thì, hỗ trợ Hàng đầu / Mới nhất / **Theo mốc thời gian - Timed**, dịch từng bình luận, đăng bình luận/trả lời/thả thích) và mô tả tương tác (mở link an toàn, nhảy timestamp).
+- [x] Hoàn thiện khung **Live Chat** thời gian thực (Top/All chat, gửi tin nhắn, dịch tự động theo lô hoặc từng tin) và màn hình chờ Công chiếu.
+- [x] Hoàn thiện trang **Shorts** trong Terminal (khung dọc, preload 5 Shorts vào RAM, tự lướt, giữ ngữ cảnh Shorts của kênh, khung bình luận cạnh bên).
+- [x] Tích hợp thẻ *Nhạc trong video này* + nút **Nhận diện nhạc Shazam v2** và hộp thoại **LAN Cast** kèm mã QR Unicode.
+- [x] **Nghiệm thu GĐ 6**: Mọi tính năng tương tác cộng đồng, dịch thuật đa luồng, Shorts và nhận diện nhạc hoạt động trọn vẹn.
 
 ### Giai đoạn 7: Thư Viện Offline, Tải Xuống, Cài Đặt 8 Mục, Tài Khoản & Sao Lưu
-- [ ] Hoàn thiện trang **Tải xuống** (hàng đợi `yt-dlp` + `FFmpeg`, chọn chất lượng/codec/nhiều luồng âm thanh, tải bản chép lời `.srt`/`.vtt`/`.txt`, hủy sạch cây tiến trình & tệp `.part`).
-- [ ] Hoàn thiện trang **Thư viện Video Offline** (tự động chuyển chế độ offline khi mất mạng, bảng quản lý dung lượng ổ đĩa với biểu đồ Thanh/Vòng TUI, cảnh báo & khóa khi chạm ngưỡng GB/%).
-- [ ] Hoàn thiện trang **Cài đặt 8 mục** có ô tìm kiếm trực tiếp, trình duyệt chọn thư mục/tệp ngay trong TUI, tự nhận diện trình phát ngoài, trình ghi 51 phím tắt tùy chỉnh + bật/tắt chế độ phím Vim, quản lý đa Hồ sơ (Profiles), đăng nhập OAuth / kết nối Trình duyệt (hỗ trợ proxy có mật khẩu), và Nhập/Xuất (JSON, Takeout, FreeTube).
-- [ ] **Nghiệm thu GĐ 7**: Hoàn tất 100% ma trận tính năng của ứng dụng.
+- [x] Hoàn thiện trang **Tải xuống** (hàng đợi `yt-dlp` + `FFmpeg`, chọn chất lượng/codec/nhiều luồng âm thanh, tải bản chép lời `.srt`/`.vtt`/`.txt`, hủy sạch cây tiến trình & tệp `.part`).
+- [x] Hoàn thiện trang **Thư viện Video Offline** (tự động chuyển chế độ offline khi mất mạng, bảng quản lý dung lượng ổ đĩa với biểu đồ Thanh/Vòng TUI, cảnh báo & khóa khi chạm ngưỡng GB/%).
+- [x] Hoàn thiện trang **Cài đặt 8 mục** có ô tìm kiếm trực tiếp, trình duyệt chọn thư mục/tệp ngay trong TUI, tự nhận diện trình phát ngoài, trình ghi 51 phím tắt tùy chỉnh + bật/tắt chế độ phím Vim, quản lý đa Hồ sơ (Profiles), đăng nhập OAuth / kết nối Trình duyệt (hỗ trợ proxy có mật khẩu), và Nhập/Xuất (JSON, Takeout, FreeTube).
+- [x] **Nghiệm thu GĐ 7**: Hoàn tất 100% ma trận tính năng của ứng dụng.
 
 ### Giai đoạn 8: Tối Ưu Hiệu Năng, Kiểm Thử Đa Nền Tảng & Đóng Gói Phát Hành
-- [ ] Kiểm thử tự động (Unit tests + Integration tests cho parser CLI, TUI snapshot tests với `ratatui::backend::TestBackend`, kiểm thử đồng bộ 16 ngôn ngữ `missing=0`, kiểm thử `libmpv` options).
-- [ ] Tinh chỉnh hiệu năng bộ nhớ (mục tiêu RAM khi duyệt TUI < 35 MB, CPU nhàn rỗi = 0%) và kiểm tra tương thích thực tế trên Windows 10/11 (PowerShell 5.1/7, Windows Terminal, WezTerm) và Linux (Arch, Ubuntu/Debian, Fedora — Wayland, X11 và SSH headless).
-- [ ] Thiết lập GitHub Actions CI/CD đóng gói tự động:
+- [x] Kiểm thử tự động (Unit tests + Integration tests cho parser CLI, TUI snapshot tests với `ratatui::backend::TestBackend`, kiểm thử đồng bộ 16 ngôn ngữ `missing=0`, kiểm thử `libmpv` options).
+- [x] Tinh chỉnh hiệu năng bộ nhớ (mục tiêu RAM khi duyệt TUI < 35 MB, CPU nhàn rỗi = 0%) và kiểm tra tương thích thực tế trên Windows 10/11 (PowerShell 5.1/7, Windows Terminal, WezTerm) và Linux (Arch, Ubuntu/Debian, Fedora — Wayland, X11 và SSH headless).
+- [x] Thiết lập GitHub Actions CI/CD đóng gói tự động:
   - **Windows**: `.zip` Portable (kèm `libmpv-2.dll`, `vulkan-1.dll`), gói cài đặt `.msi` / WinGet / Scoop manifest.
   - **Linux**: Binary `.tar.gz`, gói `.deb`, `.rpm`, `PKGBUILD` (AUR) và AppImage.
-- [ ] Viết tài liệu `README.md` & `README.vi.md` chi tiết kèm ảnh chụp/GIF demo TUI & CLI.
+- [x] Viết tài liệu `README.md` & `README.vi.md` chi tiết kèm ảnh chụp/GIF demo TUI & CLI.
 

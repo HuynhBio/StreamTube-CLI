@@ -1,0 +1,33 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="StreamTube-CLI (stube)"
+    Manufacturer="HuynhBioPatch"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="8E3C6C24-1F49-4F92-8B2E-9F6A9A7F10A1"
+    Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of StreamTube-CLI is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="StreamTube-CLI">
+        <Component Id="MainBinaries" Guid="B7F1E9D4-8443-4F26-8B53-42E8382F3D10">
+          <File Id="StubeExe" Source="$(var.BinDir)\stube.exe" KeyPath="yes" />
+          <File Id="StreamTubeCliExe" Source="$(var.BinDir)\streamtube-cli.exe" />
+          <Environment
+            Id="PATH"
+            Name="PATH"
+            Value="[INSTALLFOLDER]"
+            Permanent="no"
+            Part="last"
+            Action="set"
+            System="no" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="ProductFeature" Title="StreamTube-CLI" Level="1">
+      <ComponentRef Id="MainBinaries" />
+    </Feature>
+  </Package>
+</Wix>
+

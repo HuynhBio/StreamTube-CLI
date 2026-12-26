@@ -1,0 +1,29 @@
+{
+  "version": "0.1.0",
+  "description": "Full-featured YouTube TUI & CLI client in Rust (Alacritty wid 4K60, Sextant 2x3, SponsorBlock, Bilingual Subtitles, Shazam v2, Offline Library)",
+  "homepage": "https://github.com/HuynhBioPatch/StreamTube-CLI",
+  "license": "GPL-3.0-only",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/HuynhBioPatch/StreamTube-CLI/releases/download/v0.1.0/streamtube-cli-0.1.0-windows-x86_64-portable.zip",
+      "hash": "REPLACE_WITH_RELEASE_SHA256"
+    }
+  },
+  "bin": [
+    "stube.exe",
+    "streamtube-cli.exe"
+  ],
+  "persist": [
+    "data",
+    "offline"
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/HuynhBioPatch/StreamTube-CLI/releases/download/v$version/streamtube-cli-$version-windows-x86_64-portable.zip"
+      }
+    }
+  }
+}
+
