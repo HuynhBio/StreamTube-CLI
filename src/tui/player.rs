@@ -1708,27 +1708,51 @@ impl PlayerSession {
             }
             RenderMode::PipWindow => {
                 let prev_focus = capture_wayland_focused_window();
-                let mpv_res = Mpv::new_native(
-                    &[
-                        ("vo", "gpu"),
-                        ("hwdec", hwdec),
-                        ("border", "no"),
-                        ("ontop", "yes"),
-                        ("force-window", "immediate"),
-                        ("auto-window-resize", "no"),
-                        ("keepaspect-window", "no"),
-                        ("autofit", "480x270"),
-                        ("geometry", "100%-24:100%-48"),
-                        ("wayland-app-id", WAYLAND_PIP_APP_ID),
-                        ("title", &title_str),
-                        ("keep-open", "no"),
-                        ("osc", "no"),
-                        ("input-default-bindings", "no"),
-                        ("input-vo-keyboard", "no"),
-                        ("ytdl", "no"),
-                    ],
-                    emit_ev,
-                );
+                let is_niri = std::env::var_os("NIRI_SOCKET").is_some();
+                let mpv_res = if is_niri {
+                    Mpv::new_native(
+                        &[
+                            ("vo", "gpu,wlshm,x11"),
+                            ("hwdec", hwdec),
+                            ("border", "no"),
+                            ("ontop", "yes"),
+                            ("force-window", "immediate"),
+                            ("auto-window-resize", "no"),
+                            ("keepaspect-window", "no"),
+                            ("autofit", "480x270"),
+                            ("wayland-app-id", WAYLAND_PIP_APP_ID),
+                            ("title", &title_str),
+                            ("keep-open", "no"),
+                            ("osc", "no"),
+                            ("input-default-bindings", "no"),
+                            ("input-vo-keyboard", "no"),
+                            ("ytdl", "no"),
+                        ],
+                        emit_ev,
+                    )
+                } else {
+                    // Standard Desktop Environments (GNOME, KDE, XFCE, Cinnamon, Windows):
+                    // use `force-window=yes` (avoids 0×0 surface on GNOME Mutter), `vo=gpu,wlshm,x11`
+                    // fallback chain, and keep window border + OSC so the PiP window is visible,
+                    // draggable, and resizable on every DE.
+                    Mpv::new_native(
+                        &[
+                            ("vo", "gpu,wlshm,x11"),
+                            ("hwdec", hwdec),
+                            ("border", "yes"),
+                            ("ontop", "yes"),
+                            ("force-window", "yes"),
+                            ("autofit", "640x360"),
+                            ("geometry", "100%-24:100%-48"),
+                            ("wayland-app-id", WAYLAND_PIP_APP_ID),
+                            ("title", &title_str),
+                            ("keep-open", "no"),
+                            ("osc", "yes"),
+                            ("ytdl", "no"),
+                        ],
+                        emit_ev,
+                    )
+                };
                 if mpv_res.is_ok() {
                     if let Some(sync) = NiriViewportSync::start(&title_str, prev_focus) {
                         self.niri_sync = Some(sync);
