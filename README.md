@@ -103,11 +103,25 @@ Toàn bộ **51 phím tắt** đều có thể ghi lại trực tiếp trong **C
 - **Scoop**: `scoop install packaging/windows/scoop/streamtube-cli.json`
 - **WinGet / MSI**: Tải gói cài đặt `.msi` hoặc dùng manifest WinGet tại `packaging/windows/winget/`.
 
-### Linux (X11, Wayland, Kitty, WezTerm, Alacritty, Foot, SSH)
+### Linux (X11, Wayland / niri / Hyprland / Sway, Kitty, Ghostty, WezTerm, Alacritty, Foot, SSH)
 - **Debian / Ubuntu**: `sudo apt install ./streamtube-cli_*_amd64.deb`
 - **Fedora / RHEL**: `sudo dnf install ./streamtube-cli-*.rpm`
 - **Arch Linux (AUR)**: Dùng `packaging/linux/aur/PKGBUILD` (`makepkg -si`)
 - **AppImage / Tarball**: Tải `.AppImage` hoặc `.tar.gz` tại Releases (cần cài sẵn `libmpv`).
+
+#### Hỗ trợ Wayland (`niri` / `Hyprland` / `Sway`)
+- **Video nhúng HD trong ô Terminal (Kitty Graphics SHM)**: Trên **Kitty**, **Ghostty**, **WezTerm**, nhấn `v` chọn chế độ `Inline (Kitty HD)` để phát video pixel thật qua `/dev/shm` khớp 100% tọa độ ô terminal mà không cần X11 `--wid`.
+- **Cửa sổ nổi PiP 4K60 trên `niri`**: Tự động gọi `niri msg` khi có `NIRI_SOCKET`. Để ghim góc cố định và không cướp focus bàn phím, thêm vào `~/.config/niri/config.kdl`:
+  ```kdl
+  window-rule {
+      match title="^StreamTube PiP"
+      open-floating true
+      open-focused false
+      default-column-width { fixed 640; }
+      default-window-height { fixed 360; }
+      default-floating-position x=24 y=48 relative-to="bottom-right"
+  }
+  ```
 
 ### Tự Biên Dịch Từ Mã Nguồn (Rust 1.85+ / Edition 2024)
 ```bash

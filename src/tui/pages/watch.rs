@@ -395,11 +395,17 @@ pub fn render_watch_page(
         let meta_area = left_chunks[3];
 
         // ── Video Viewport ──
+        let mode_badge = if sess.active_mode == RenderMode::InlineTerminal
+            && images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty
+        {
+            "Inline (Kitty HD)"
+        } else {
+            sess.active_mode.label()
+        };
         let vid_block = Block::default()
             .title(format!(
-                " {} [{}] ",
+                " {} [{mode_badge}] ",
                 if sess.paused { "⏸" } else { "▶" },
-                sess.active_mode.label()
             ))
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.border))
@@ -428,16 +434,29 @@ pub fn render_watch_page(
                     );
                 }
                 RenderMode::InlineTerminal => {
-                    sess.update_inline_frame(inner.width, inner.height, block_mode);
-                    if let Some(grid) = &sess.inline_grid {
-                        frame.render_widget(grid, inner);
+                    if images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty {
+                        sess.update_inline_frame_kitty(inner.width, inner.height);
+                        embed_rect = Some(inner);
+                        if sess.latest_kitty_frame.is_none() {
+                            let thumb = sess
+                                .video
+                                .as_ref()
+                                .map(|v| v.thumbnail.clone())
+                                .unwrap_or_default();
+                            images.render_url(&thumb, frame, inner, Style::default().bg(Color::Rgb(0, 0, 0)));
+                        }
                     } else {
-                        let thumb = sess
-                            .video
-                            .as_ref()
-                            .map(|v| v.thumbnail.clone())
-                            .unwrap_or_default();
-                        images.render_url(&thumb, frame, inner, Style::default().bg(Color::Rgb(0, 0, 0)));
+                        sess.update_inline_frame(inner.width, inner.height, block_mode);
+                        if let Some(grid) = &sess.inline_grid {
+                            frame.render_widget(grid, inner);
+                        } else {
+                            let thumb = sess
+                                .video
+                                .as_ref()
+                                .map(|v| v.thumbnail.clone())
+                                .unwrap_or_default();
+                            images.render_url(&thumb, frame, inner, Style::default().bg(Color::Rgb(0, 0, 0)));
+                        }
                     }
                     // Centered bilingual subtitle overlay box at bottom of inline viewport
                     render_bilingual_subtitle_overlay(frame, inner, sess, theme);

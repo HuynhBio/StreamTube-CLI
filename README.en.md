@@ -101,11 +101,25 @@ All **51 shortcuts** are customizable via the live key recorder in **Settings â†
 - **Scoop**: `scoop install packaging/windows/scoop/streamtube-cli.json`
 - **WinGet / MSI**: Download the `.msi` installer from Releases or apply the WinGet manifest in `packaging/windows/winget/`.
 
-### Linux (X11, Wayland, Kitty, WezTerm, Alacritty, Foot, SSH)
+### Linux (X11, Wayland / niri / Hyprland / Sway, Kitty, Ghostty, WezTerm, Alacritty, Foot, SSH)
 - **Debian / Ubuntu**: `sudo apt install ./streamtube-cli_*_amd64.deb`
 - **Fedora / RHEL**: `sudo dnf install ./streamtube-cli-*.rpm`
 - **Arch Linux (AUR)**: Build with `packaging/linux/aur/PKGBUILD` (`makepkg -si`)
 - **AppImage / Tarball**: Download `.AppImage` or `.tar.gz` from Releases (`libmpv` required for playback).
+
+#### Wayland Support (`niri` / `Hyprland` / `Sway`)
+- **HD Inline Video inside Terminal Cells (Kitty Graphics SHM)**: On **Kitty**, **Ghostty**, or **WezTerm**, press `v` to select `Inline (Kitty HD)` for pixel-accurate `/dev/shm` video aligned to terminal cells without X11 `--wid`.
+- **4K60 GPU PiP on `niri`**: Automatically floats via `niri msg` when `NIRI_SOCKET` is set. For corner pinning without stealing terminal keyboard focus, add to `~/.config/niri/config.kdl`:
+  ```kdl
+  window-rule {
+      match title="^StreamTube PiP"
+      open-floating true
+      open-focused false
+      default-column-width { fixed 640; }
+      default-window-height { fixed 360; }
+      default-floating-position x=24 y=48 relative-to="bottom-right"
+  }
+  ```
 
 ### Build From Source (Rust 1.85+ / Edition 2024)
 ```bash

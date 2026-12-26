@@ -111,9 +111,16 @@ impl TuiApp {
             || (self.show_suggestions && self.focus == FocusArea::Search)
             || self.context_menu.is_some()
             || self.modal.is_some();
+        let is_kitty = self.images.protocol() == ImageProtocol::Kitty;
+        self.pending_kitty_rect = None;
         if let Some(sess) = self.players.active_session_mut() {
             let sync_target = if overlay_occludes { None } else { embed_rect };
-            sess.sync_embed_bounds(sync_target, area.width, area.height);
+            if sess.active_mode == RenderMode::InlineTerminal && is_kitty {
+                self.pending_kitty_rect = sync_target;
+                sess.sync_embed_bounds(None, area.width, area.height);
+            } else {
+                sess.sync_embed_bounds(sync_target, area.width, area.height);
+            }
         }
 
         if self.drawer_open {
@@ -439,6 +446,29 @@ impl TuiApp {
                 }
                 None
             }
+        }
+    }
+
+    /// Flushes the latest HD BGRA frame via Kitty Graphics Protocol (`t=s` SHM / `t=d`)
+    /// directly after Ratatui finishes painting the frame, or clears it when occluded/hidden.
+    pub(super) fn flush_kitty_video(
+        &self,
+        presenter: &mut crate::tui::kitty_video::KittyVideoPresenter,
+    ) {
+        if let Some(rect) = self.pending_kitty_rect
+            && let Some(sess) = self.players.active_session()
+            && sess.active_mode == RenderMode::InlineTerminal
+            && let Some(frame) = &sess.latest_kitty_frame
+        {
+            presenter.present(
+                &frame.data,
+                frame.width,
+                frame.height,
+                frame.picture_serial,
+                rect,
+            );
+        } else {
+            presenter.clear();
         }
     }
 }

@@ -129,12 +129,65 @@ pub fn cell_rect_to_pixels(
     }
 }
 
-/// Attempts to pin/stick a floating PiP window on Hyprland or Sway Wayland compositors.
+/// Parses `niri msg --json windows` output and returns the numeric window `id` matching
+/// `window_title` (or a `"StreamTube PiP"` prefix fallback).
+pub fn find_niri_window_id(windows_json: &str, window_title: &str) -> Option<u64> {
+    let list: serde_json::Value = serde_json::from_str(windows_json).ok()?;
+    let arr = list.as_array()?;
+    // 1. Exact title match
+    if let Some(id) = arr.iter().find_map(|w| {
+        (w.get("title").and_then(|t| t.as_str()) == Some(window_title))
+            .then(|| w.get("id").and_then(|v| v.as_u64()))
+            .flatten()
+    }) {
+        return Some(id);
+    }
+    // 2. Fallback: any StreamTube PiP window
+    arr.iter().find_map(|w| {
+        w.get("title")
+            .and_then(|t| t.as_str())
+            .filter(|t| t.starts_with("StreamTube PiP"))
+            .and_then(|_| w.get("id").and_then(|v| v.as_u64()))
+    })
+}
+
+/// Attempts to pin/float a PiP window on Hyprland, Sway, or niri Wayland compositors.
 pub fn try_pin_wayland_pip(window_title: &str) {
     #[cfg(target_os = "linux")]
     {
         let title = window_title.to_string();
-        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        if std::env::var_os("NIRI_SOCKET").is_some() {
+            let _ = std::thread::Builder::new()
+                .name("niri-pip-pin".into())
+                .spawn(move || {
+                    for delay_ms in [250u64, 350, 500] {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        let Ok(out) = std::process::Command::new("niri")
+                            .args(["msg", "--json", "windows"])
+                            .output()
+                        else {
+                            return;
+                        };
+                        if !out.status.success() {
+                            continue;
+                        }
+                        let json = String::from_utf8_lossy(&out.stdout);
+                        if let Some(id) = find_niri_window_id(&json, &title) {
+                            let id_s = id.to_string();
+                            let _ = std::process::Command::new("niri")
+                                .args(["msg", "action", "move-window-to-floating", "--id", &id_s])
+                                .output();
+                            let _ = std::process::Command::new("niri")
+                                .args(["msg", "action", "set-window-width", "--id", &id_s, "480"])
+                                .output();
+                            let _ = std::process::Command::new("niri")
+                                .args(["msg", "action", "set-window-height", "--id", &id_s, "270"])
+                                .output();
+                            return;
+                        }
+                    }
+                });
+        } else if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
             let _ = std::thread::Builder::new()
                 .name("hypr-pip-pin".into())
                 .spawn(move || {
@@ -788,6 +841,20 @@ mod tests {
         assert_eq!(parse_window_id("0x00c00002"), Some(0x00c00002));
         assert_eq!(parse_window_id("0"), None);
         assert_eq!(parse_window_id("not-a-wid"), None);
+    }
+
+    #[test]
+    fn finds_niri_pip_window_id_from_json() {
+        let sample = r#"[
+            {"id": 11, "title": "Alacritty", "app_id": "Alacritty"},
+            {"id": 42, "title": "StreamTube PiP — Rust 2024", "app_id": "mpv"}
+        ]"#;
+        assert_eq!(
+            find_niri_window_id(sample, "StreamTube PiP — Rust 2024"),
+            Some(42)
+        );
+        assert_eq!(find_niri_window_id(sample, "Other Title"), Some(42));
+        assert_eq!(find_niri_window_id("[]", "StreamTube PiP"), None);
     }
 }
 

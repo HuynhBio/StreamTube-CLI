@@ -11,6 +11,7 @@ pub mod app;
 pub mod clipboard;
 pub mod image_pool;
 pub mod keymap;
+pub mod kitty_video;
 pub mod pages;
 pub mod player;
 pub mod sextant;

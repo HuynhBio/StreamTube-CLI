@@ -111,10 +111,12 @@ pub fn run_tui(initial_incognito: bool) -> Result<()> {
     let (term_tx, term_rx) = unbounded::<TermEvent>();
     spawn_term_reader(term_tx, Arc::clone(&stop_reader), Arc::clone(&pause_reader));
 
+    let mut kitty_presenter = crate::tui::kitty_video::KittyVideoPresenter::new();
     let mut dirty = true;
     loop {
         if dirty {
             terminal.draw(|frame| app.draw(frame))?;
+            app.flush_kitty_video(&mut kitty_presenter);
             dirty = false;
         }
 

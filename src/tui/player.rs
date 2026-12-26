@@ -208,6 +208,7 @@ pub struct PlayerSession {
     pub last_skipped: Option<(Segment, f64)>,
     // Inline frame cache & native overlay
     pub inline_grid: Option<CellGrid>,
+    pub latest_kitty_frame: Option<crate::core::player::mpv::VideoFrame>,
     last_inline_size: (u16, u16),
     last_inline_serial: u64,
     embed: Option<EmbeddedSurface>,
@@ -331,6 +332,7 @@ impl PlayerSession {
             sb_muted_uuid: None,
             last_skipped: None,
             inline_grid: None,
+            latest_kitty_frame: None,
             last_inline_size: (0, 0),
             last_inline_serial: 0,
             embed: None,
@@ -709,6 +711,29 @@ impl PlayerSession {
                 }
                 _ => embed.set_visible(false),
             }
+        }
+    }
+
+    /// Updates the cached HD BGRA frame for Kitty Graphics Protocol (`t=s` SHM / `t=d`) inline playback.
+    /// Requests crisp pixel resolution (`cols * 10 × rows * 20`, up to `960×540`) from `libmpv`.
+    pub fn update_inline_frame_kitty(&mut self, cols: u16, rows: u16) {
+        if self.active_mode != RenderMode::InlineTerminal || cols < 4 || rows < 2 {
+            return;
+        }
+        let Some(mpv) = &self.mpv else {
+            return;
+        };
+        let target_w = ((cols as u32) * 10).clamp(160, 960);
+        let target_h = ((rows as u32) * 20).clamp(90, 540);
+        if self.last_inline_size != (cols, rows) {
+            mpv.set_render_size(target_w, target_h);
+            self.last_inline_size = (cols, rows);
+        }
+        if let Some(frame) = mpv.take_frame()
+            && (frame.picture_serial != self.last_inline_serial || self.latest_kitty_frame.is_none())
+        {
+            self.last_inline_serial = frame.picture_serial;
+            self.latest_kitty_frame = Some(frame);
         }
     }
 
