@@ -103,6 +103,11 @@ impl ImageProtocol {
             _ => None,
         }
     }
+
+    /// Returns `true` for pixel-accurate inline HD video protocols (Kitty Graphics & iTerm2 OSC 1337).
+    pub fn supports_inline_hd_video(self) -> bool {
+        matches!(self, Self::Kitty | Self::ITerm2)
+    }
 }
 
 /// Detects the best terminal image protocol from environment variables without
@@ -131,14 +136,11 @@ pub fn detect_protocol_from_env() -> ImageProtocol {
         return ImageProtocol::Sextant;
     }
 
-    // Kitty Graphics Protocol terminals (Kitty, Ghostty, WezTerm).
+    // Kitty Graphics Protocol terminals (Kitty, Ghostty).
     if std::env::var_os("KITTY_WINDOW_ID").is_some()
         || std::env::var_os("KITTY_PID").is_some()
         || term.contains("kitty")
         || term_program == "kitty"
-        || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
-        || std::env::var_os("WEZTERM_PANE").is_some()
-        || term_program == "wezterm"
         || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
         || term.contains("ghostty")
         || term_program == "ghostty"
@@ -146,8 +148,13 @@ pub fn detect_protocol_from_env() -> ImageProtocol {
         return ImageProtocol::Kitty;
     }
 
-    // iTerm2 inline images.
-    if term_program == "iterm.app"
+    // WezTerm & iTerm2: WezTerm enables iTerm2 OSC 1337 inline images by default
+    // (`enable_kitty_graphics` is false by default in WezTerm), working out-of-the-box
+    // on Windows, Linux, Wayland, and SSH without any `~/.wezterm.lua` edits.
+    if std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+        || std::env::var_os("WEZTERM_PANE").is_some()
+        || term_program == "wezterm"
+        || term_program == "iterm.app"
         || std::env::var("LC_TERMINAL")
             .unwrap_or_default()
             .eq_ignore_ascii_case("iterm2")
@@ -201,11 +208,21 @@ pub fn probe_terminal_picker() -> (ImageProtocol, Picker) {
     // Query live terminal capabilities (font size + Kitty/Sixel/iTerm2 support).
     match Picker::from_query_stdio() {
         Ok(mut picker) => {
-            // Never downgrade a known Kitty Graphics terminal (Kitty/Ghostty/WezTerm)
+            // Never downgrade a known Kitty Graphics terminal (Kitty/Ghostty)
             // to Sixel/iTerm2/Halfblocks if DA1 reports Sixel before Kitty!
             if env_proto == ImageProtocol::Kitty {
                 apply_picker_protocol(&mut picker, ImageProtocol::Kitty);
                 return (ImageProtocol::Kitty, picker);
+            }
+            // On WezTerm/iTerm2: upgrade to Kitty if the terminal explicitly answered Kitty
+            // (e.g. `config.enable_kitty_graphics = true`), otherwise stick to native iTerm2.
+            if env_proto == ImageProtocol::ITerm2 {
+                let chosen = match picker.protocol_type() {
+                    ProtocolType::Kitty => ImageProtocol::Kitty,
+                    _ => ImageProtocol::ITerm2,
+                };
+                apply_picker_protocol(&mut picker, chosen);
+                return (chosen, picker);
             }
             let detected = match picker.protocol_type() {
                 ProtocolType::Kitty => ImageProtocol::Kitty,

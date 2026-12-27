@@ -5,8 +5,11 @@
 //! terminal cell rectangle `(x, y, cols, rows)` without needing X11 `--wid` or cross-process
 //! window embedding — working seamlessly on **Kitty**, **Ghostty**, and **WezTerm** under
 //! pure Wayland compositors like **niri**.
+use super::image_pool::ImageProtocol;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use image::ColorType;
+use image::codecs::jpeg::JpegEncoder;
 use ratatui::layout::Rect;
 use std::io::{self, Write};
 #[cfg(target_os = "linux")]
@@ -26,17 +29,22 @@ const DIRECT_CHUNK_BYTES: usize = 4096;
 const SHM_MIN_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const DIRECT_MIN_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Returns `true` when running inside WezTerm (locally or with WezTerm env vars).
+pub fn is_wezterm() -> bool {
+    std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+        || std::env::var_os("WEZTERM_PANE").is_some()
+        || std::env::var("TERM_PROGRAM")
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("wezterm")
+}
+
 /// Returns `true` when zero-copy Linux `/dev/shm` (`t=s`) transport should be used.
 pub fn prefers_shm_transport() -> bool {
     #[cfg(target_os = "linux")]
     {
         std::env::var_os("SSH_CONNECTION").is_none()
             && std::env::var_os("TMUX").is_none()
-            && std::env::var_os("WEZTERM_EXECUTABLE").is_none()
-            && std::env::var_os("WEZTERM_PANE").is_none()
-            && !std::env::var("TERM_PROGRAM")
-                .unwrap_or_default()
-                .eq_ignore_ascii_case("wezterm")
+            && !is_wezterm()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -92,14 +100,48 @@ pub fn format_shm_sequence(
     )
 }
 
+/// Encodes tightly packed RGB24 pixels into a fast quality-75 JPEG buffer for iTerm2 OSC 1337.
+pub fn encode_rgb24_jpeg(rgb24: &[u8], pixel_w: u32, pixel_h: u32, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    let mut enc = JpegEncoder::new_with_quality(&mut *out, 75);
+    enc.encode(rgb24, pixel_w, pixel_h, ColorType::Rgb8.into())
+        .is_ok()
+}
+
+/// Formats an iTerm2 Inline Image (`OSC 1337;File=inline=1`) escape sequence positioned
+/// at 1-based terminal coordinates `(rect.x + 1, rect.y + 1)` — supported out-of-the-box
+/// by **WezTerm** (default config, Windows/Linux/Wayland/SSH) and **iTerm2**.
+pub fn format_iterm2_sequence(image_bytes: &[u8], rect: Rect) -> String {
+    let encoded = B64.encode(image_bytes);
+    let row = rect.y.saturating_add(1);
+    let col = rect.x.saturating_add(1);
+    format!(
+        "\x1b7\x1b[{row};{col}H\x1b]1337;File=inline=1;size={};width={};height={};preserveAspectRatio=0:{encoded}\x07\x1b8",
+        image_bytes.len(),
+        rect.width,
+        rect.height
+    )
+}
+
 /// Formats a Kitty Graphics Protocol direct chunked (`t=d`) transmit+display sequence
-/// with fixed placement `p=1`.
+/// with fixed placement `p=1` (omitted on WezTerm where explicit placement replacement is flaky).
 pub fn format_direct_sequence(
     rgb24: &[u8],
     pixel_w: u32,
     pixel_h: u32,
     rect: Rect,
     image_id: u32,
+) -> String {
+    format_direct_sequence_with_placement(rgb24, pixel_w, pixel_h, rect, image_id, !is_wezterm())
+}
+
+fn format_direct_sequence_with_placement(
+    rgb24: &[u8],
+    pixel_w: u32,
+    pixel_h: u32,
+    rect: Rect,
+    image_id: u32,
+    include_placement_id: bool,
 ) -> String {
     let encoded = B64.encode(rgb24);
     let bytes = encoded.as_bytes();
@@ -113,6 +155,7 @@ pub fn format_direct_sequence(
         return out;
     }
 
+    let placement = if include_placement_id { ",p=1" } else { "" };
     let chunks: Vec<&[u8]> = bytes.chunks(DIRECT_CHUNK_BYTES).collect();
     let last_idx = chunks.len().saturating_sub(1);
     for (idx, chunk) in chunks.into_iter().enumerate() {
@@ -120,7 +163,7 @@ pub fn format_direct_sequence(
         let chunk_str = std::str::from_utf8(chunk).unwrap_or("");
         if idx == 0 {
             out.push_str(&format!(
-                "\x1b_Ga=T,f=24,t=d,s={pixel_w},v={pixel_h},c={},r={},i={image_id},p=1,q=2,C=1,m={more};{chunk_str}\x1b\\",
+                "\x1b_Ga=T,f=24,t=d,s={pixel_w},v={pixel_h},c={},r={},i={image_id}{placement},q=2,C=1,m={more};{chunk_str}\x1b\\",
                 rect.width, rect.height
             ));
         } else {
@@ -131,14 +174,17 @@ pub fn format_direct_sequence(
     out
 }
 
-/// Stateful presenter managing Kitty Graphics video frame uploads, FPS pacing, and cleanup.
+/// Stateful presenter managing Kitty Graphics & iTerm2 OSC 1337 video frame uploads,
+/// FPS pacing, and cleanup.
 #[derive(Default)]
 pub struct KittyVideoPresenter {
     visible: bool,
+    last_was_iterm2: bool,
     last_serial: u64,
     last_rect: Option<Rect>,
     last_present_at: Option<Instant>,
     rgb_scratch: Vec<u8>,
+    jpeg_scratch: Vec<u8>,
 }
 
 impl KittyVideoPresenter {
@@ -146,8 +192,8 @@ impl KittyVideoPresenter {
         Self::default()
     }
 
-    /// Presents `bgra` (`pixel_w × pixel_h`) at `rect` if the frame or cell bounds changed,
-    /// paced at 30 FPS (SHM) / 20 FPS (direct PTY) to prevent terminal flicker & PTY stalls.
+    /// Presents `bgra` (`pixel_w × pixel_h`) at `rect` using Kitty Graphics or iTerm2 OSC 1337,
+    /// paced at 30 FPS (SHM) / 20 FPS (direct PTY / iTerm2) to prevent flicker & PTY stalls.
     pub fn present(
         &mut self,
         bgra: &[u8],
@@ -155,16 +201,18 @@ impl KittyVideoPresenter {
         pixel_h: u32,
         serial: u64,
         rect: Rect,
+        protocol: ImageProtocol,
     ) {
         if pixel_w == 0 || pixel_h == 0 || rect.width < 2 || rect.height < 2 {
             self.clear();
             return;
         }
-        let rect_changed = self.last_rect != Some(rect);
+        let use_iterm2 = protocol == ImageProtocol::ITerm2;
+        let rect_changed = self.last_rect != Some(rect) || self.last_was_iterm2 != use_iterm2;
         if self.visible && self.last_serial == serial && !rect_changed {
             return;
         }
-        let min_interval = if prefers_shm_transport() {
+        let min_interval = if !use_iterm2 && prefers_shm_transport() {
             SHM_MIN_FRAME_INTERVAL
         } else {
             DIRECT_MIN_FRAME_INTERVAL
@@ -184,25 +232,46 @@ impl KittyVideoPresenter {
         }
 
         bgra_to_rgb24(&bgra[..expected], &mut self.rgb_scratch);
-        let seq = self.build_transmit_sequence(pixel_w, pixel_h, rect);
+        let seq = if use_iterm2 {
+            if !encode_rgb24_jpeg(&self.rgb_scratch, pixel_w, pixel_h, &mut self.jpeg_scratch) {
+                return;
+            }
+            format_iterm2_sequence(&self.jpeg_scratch, rect)
+        } else {
+            self.build_transmit_sequence(pixel_w, pixel_h, rect)
+        };
         let mut stdout = io::stdout().lock();
         let _ = stdout.write_all(seq.as_bytes());
         let _ = stdout.flush();
 
         self.visible = true;
+        self.last_was_iterm2 = use_iterm2;
         self.last_serial = serial;
         self.last_rect = Some(rect);
         self.last_present_at = Some(Instant::now());
     }
 
-    /// Erases the displayed Kitty video image if currently visible.
+    /// Erases the displayed inline video image if currently visible.
     pub fn clear(&mut self) {
         if !self.visible {
             return;
         }
-        let seq = format_delete_sequence(KITTY_VIDEO_IMAGE_ID);
         let mut stdout = io::stdout().lock();
-        let _ = stdout.write_all(seq.as_bytes());
+        if self.last_was_iterm2 {
+            if let Some(rect) = self.last_rect {
+                let blank = " ".repeat(rect.width as usize);
+                let _ = stdout.write_all(b"\x1b7");
+                for dy in 0..rect.height {
+                    let row = rect.y.saturating_add(dy).saturating_add(1);
+                    let col = rect.x.saturating_add(1);
+                    let _ = write!(stdout, "\x1b[{row};{col}H{blank}");
+                }
+                let _ = stdout.write_all(b"\x1b8");
+            }
+        } else {
+            let seq = format_delete_sequence(KITTY_VIDEO_IMAGE_ID);
+            let _ = stdout.write_all(seq.as_bytes());
+        }
         let _ = stdout.flush();
         self.visible = false;
         self.last_rect = None;
@@ -270,9 +339,24 @@ mod tests {
         assert!(shm.starts_with("\x1b7\x1b[3;5H\x1b_Ga=T,f=24,t=s,s=640,v=360,c=80,r=24,i=9001,p=1,q=2,C=1;"));
         assert!(shm.ends_with("\x1b\\\x1b8"));
 
-        let direct = format_direct_sequence(&[255, 0, 128, 10, 20, 30], 2, 1, rect, KITTY_VIDEO_IMAGE_ID);
+        let direct = format_direct_sequence_with_placement(
+            &[255, 0, 128, 10, 20, 30],
+            2,
+            1,
+            rect,
+            KITTY_VIDEO_IMAGE_ID,
+            true,
+        );
         assert!(direct.contains("t=d,s=2,v=1,c=80,r=24,i=9001,p=1,q=2,C=1,m=0;"));
         assert!(direct.ends_with("\x1b\\\x1b8"));
+
+        let mut jpg = Vec::new();
+        assert!(encode_rgb24_jpeg(&[255, 0, 128, 10, 20, 30], 2, 1, &mut jpg));
+        assert!(jpg.starts_with(&[0xFF, 0xD8]));
+        let iterm2 = format_iterm2_sequence(&jpg, rect);
+        assert!(iterm2.starts_with("\x1b7\x1b[3;5H\x1b]1337;File=inline=1;size="));
+        assert!(iterm2.contains(";width=80;height=24;preserveAspectRatio=0:"));
+        assert!(iterm2.ends_with("\x07\x1b8"));
 
         let del = format_delete_sequence(KITTY_VIDEO_IMAGE_ID);
         assert_eq!(del, "\x1b_Ga=d,d=i,i=9001,q=2\x1b\\");

@@ -116,7 +116,7 @@ impl RenderMode {
         match self {
             Self::Auto if !audio_only_setting
                 && support == EmbedSupport::WaylandPipOnly
-                && proto == ImageProtocol::Kitty =>
+                && proto.supports_inline_hd_video() =>
             {
                 Self::InlineTerminal
             }

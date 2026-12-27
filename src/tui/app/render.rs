@@ -61,6 +61,12 @@ impl TuiApp {
             {
                 "Kitty HD"
             }
+            Some(s)
+                if s.active_mode == RenderMode::InlineTerminal
+                    && self.images.protocol() == ImageProtocol::ITerm2 =>
+            {
+                "Inline HD"
+            }
             Some(s) => s.active_mode.label(),
             None => "Auto",
         };
@@ -147,11 +153,11 @@ impl TuiApp {
             || (self.show_suggestions && self.focus == FocusArea::Search)
             || self.context_menu.is_some()
             || self.modal.is_some();
-        let is_kitty = self.images.protocol() == ImageProtocol::Kitty;
+        let is_hd_inline = self.images.protocol().supports_inline_hd_video();
         self.pending_kitty_rect = None;
         if let Some(sess) = self.players.active_session_mut() {
             let sync_target = if overlay_occludes { None } else { embed_rect };
-            if sess.active_mode == RenderMode::InlineTerminal && is_kitty {
+            if sess.active_mode == RenderMode::InlineTerminal && is_hd_inline {
                 self.pending_kitty_rect = sync_target;
                 sess.sync_embed_bounds(None, area.width, area.height);
             } else {
@@ -502,6 +508,7 @@ impl TuiApp {
                 frame.height,
                 frame.picture_serial,
                 rect,
+                self.images.protocol(),
             );
         } else {
             presenter.clear();

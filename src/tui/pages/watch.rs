@@ -396,9 +396,13 @@ pub fn render_watch_page(
 
         // ── Video Viewport ──
         let is_kitty_inline = sess.active_mode == RenderMode::InlineTerminal
-            && images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty;
+            && images.protocol().supports_inline_hd_video();
         let mode_badge = if is_kitty_inline {
-            "Inline (Kitty HD)"
+            if images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty {
+                "Inline (Kitty HD)"
+            } else {
+                "Inline (HD)"
+            }
         } else {
             sess.active_mode.label()
         };

@@ -33,13 +33,15 @@ impl TuiApp {
                 }
             }
             WatchAction::CycleRenderMode => {
-                let is_kitty = self.images.protocol() == ImageProtocol::Kitty;
+                let proto = self.images.protocol();
                 let tab_id = self.active_tab().id;
                 let incog = self.active_tab().incognito || incognito::global_active();
                 let s = self.players.ensure_session_for_tab(tab_id, incog);
                 let mode = s.cycle_render_mode(spawn_net);
-                let lbl = if mode == RenderMode::InlineTerminal && is_kitty {
+                let lbl = if mode == RenderMode::InlineTerminal && proto == ImageProtocol::Kitty {
                     "Inline (Kitty HD)"
+                } else if mode == RenderMode::InlineTerminal && proto == ImageProtocol::ITerm2 {
+                    "Inline (HD)"
                 } else {
                     mode.label()
                 };

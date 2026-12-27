@@ -1025,12 +1025,24 @@ impl TuiApp {
             PaletteCommand::PlayPause => self.handle_watch_action(WatchAction::TogglePause),
             PaletteCommand::AudioOnly => self.handle_shortcut(Action::AudioOnly),
             PaletteCommand::KittyMode => {
-                self.set_image_protocol(ImageProtocol::Kitty);
+                if !self.images.protocol().supports_inline_hd_video() {
+                    let target = if crate::tui::kitty_video::is_wezterm() {
+                        ImageProtocol::ITerm2
+                    } else {
+                        ImageProtocol::Kitty
+                    };
+                    self.set_image_protocol(target);
+                }
                 if let Some(s) = self.players.active_session_mut() {
                     s.set_render_mode(RenderMode::InlineTerminal, spawn_net);
                 }
+                let lbl = if self.images.protocol() == ImageProtocol::ITerm2 {
+                    "Mode: Inline (HD / iTerm2)"
+                } else {
+                    "Mode: Inline (Kitty HD)"
+                };
                 self.push_toast(
-                    "Mode: Inline (Kitty HD)".to_string(),
+                    lbl.to_string(),
                     Vec::new(),
                     Duration::from_secs(2),
                 );

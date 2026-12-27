@@ -256,7 +256,7 @@ pub fn render_shorts_page(
         .border_style(Style::default().fg(ambient_col))
         .style(
             if sess.active_mode == RenderMode::InlineTerminal
-                && images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty
+                && images.protocol().supports_inline_hd_video()
             {
                 Style::default().bg(Color::Reset)
             } else {
@@ -296,7 +296,7 @@ pub fn render_shorts_page(
                 );
             }
             RenderMode::InlineTerminal => {
-                if images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty {
+                if images.protocol().supports_inline_hd_video() {
                     let sub_h: u16 = if sess.captions_enabled && inner.height >= 8 { 2 } else { 0 };
                     let vid_rect = Rect::new(
                         inner.x,
