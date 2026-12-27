@@ -15,9 +15,11 @@
 //! auto-recovery, and independent per-tab playback with a 60-second background grace timer.
 use super::image_pool::{ImageProtocol, detect_protocol_from_env};
 use super::sextant::{BlockMode, CellGrid};
+#[cfg(target_os = "linux")]
+use super::video_embed::WAYLAND_PIP_APP_ID;
 use super::video_embed::{
-    EmbedSupport, EmbeddedSurface, WAYLAND_PIP_APP_ID, capture_wayland_focused_window,
-    detect_embed_support, side_window_geometry_for_active_monitor, try_place_side_window_right,
+    EmbedSupport, EmbeddedSurface, capture_wayland_focused_window, detect_embed_support,
+    side_window_target_for_active_monitor, try_place_side_window_right,
 };
 use crate::core::api::music_id;
 use crate::core::api::services::{self, Segment};
@@ -191,6 +193,7 @@ pub struct PlayerSession {
     pub shazam_result: Option<MusicTrack>,
     pub shazam_error: Option<String>,
     pub eof_count: u64,
+    eof_handled: bool,
     pub is_short_mode: bool,
     // Playback state
     pub loading: bool,
@@ -324,6 +327,7 @@ impl PlayerSession {
             shazam_result: None,
             shazam_error: None,
             eof_count: 0,
+            eof_handled: false,
             is_short_mode: false,
             loading: false,
             error: None,
@@ -422,6 +426,7 @@ impl PlayerSession {
         self.sb_muted_uuid = None;
         self.last_skipped = None;
         self.recover_attempts = 0;
+        self.eof_handled = false;
         self.inline_grid = None;
         self.last_inline_serial = 0;
         self.auto_crop = AutoCrop::default();
@@ -453,7 +458,7 @@ impl PlayerSession {
             self.video = Some(offline_vid);
             self.loading = false;
             if spawn_network {
-                self.start_mpv_local(&path, resume_at);
+                self.start_mpv_local(&path, resume_at, false);
             }
             return;
         }
@@ -694,6 +699,7 @@ impl PlayerSession {
         let was_paused = self.paused;
         self.active_mode = resolved;
         self.error = None;
+        self.eof_handled = false;
         self.inline_grid = None;
         self.latest_kitty_frame = None;
         self.last_inline_size = (0, 0);
@@ -706,16 +712,15 @@ impl PlayerSession {
             return;
         }
         if let Some(path) = self.offline_path.clone() {
-            self.start_mpv_local(&path, resume_at);
-            if was_paused {
-                self.set_paused(true);
-            }
+            self.start_mpv_local(&path, resume_at, was_paused);
         } else if let Some(info) = self.stream_info.clone() {
-            self.start_mpv_stream(&info, resume_at);
-            if was_paused {
-                self.set_paused(true);
+            self.start_mpv_stream(&info, resume_at, was_paused);
+            if self.captions_enabled && !self.captions.is_empty() {
+                let idx = self.caption_index.or_else(|| self.pick_preferred_caption_index());
+                self.select_caption_track(idx);
             }
         }
+        events::request_redraw();
     }
 
     pub fn cycle_render_mode(&mut self, spawn_network: bool) -> RenderMode {
@@ -804,6 +809,23 @@ impl PlayerSession {
     }
 
     pub fn set_paused(&mut self, paused: bool) {
+        // If the user closed the Mode B Side Window (X) or VO shut down earlier,
+        // pressing Play (`paused == false`) seamlessly reopens playback at `self.time`.
+        if !paused && self.mpv.is_none() && !self.loading && self.video.is_some() {
+            let resume_at = self.time;
+            if let Some(path) = self.offline_path.clone() {
+                self.start_mpv_local(&path, resume_at, false);
+                return;
+            }
+            if let Some(info) = self.stream_info.clone() {
+                self.start_mpv_stream(&info, resume_at, false);
+                if self.captions_enabled && !self.captions.is_empty() {
+                    let idx = self.caption_index.or_else(|| self.pick_preferred_caption_index());
+                    self.select_caption_track(idx);
+                }
+                return;
+            }
+        }
         self.paused = paused;
         if let Some(mpv) = &self.mpv {
             mpv.set_flag("pause", paused);
@@ -818,6 +840,7 @@ impl PlayerSession {
             seconds.max(0.0)
         };
         self.time = clamped;
+        self.eof_handled = false;
         if let Some(mpv) = &self.mpv {
             let s = format!("{clamped:.3}");
             let _ = mpv.command(&["seek", &s, "absolute"]);
@@ -1387,7 +1410,8 @@ impl PlayerSession {
             && let Some(info) = self.stream_info.clone()
         {
             let resume = self.time;
-            self.start_mpv_stream(&info, resume);
+            let was_paused = self.paused;
+            self.start_mpv_stream(&info, resume, was_paused);
         }
     }
 
@@ -1607,22 +1631,33 @@ impl PlayerSession {
 
     // ───────────────────────── Internal mpv Engine Construction ─────────────────────────
 
-    fn start_mpv_local(&mut self, file_path: &str, resume_at: f64) {
+    fn start_mpv_local(&mut self, file_path: &str, resume_at: f64, start_paused: bool) {
         let Some(mpv) = self.ensure_mpv() else {
             return;
         };
         self.apply_playback_props(&mpv);
+        if self.active_mode == RenderMode::PipWindow {
+            let title_str = self
+                .video
+                .as_ref()
+                .map(|v| format!("StreamTube Video — {}", v.title))
+                .unwrap_or_else(|| "StreamTube Video".to_string());
+            mpv.set("title", &title_str);
+        }
+        mpv.set_flag("pause", start_paused);
         if resume_at > 1.0 {
             mpv.set("start", &format!("{resume_at:.2}"));
         } else {
             mpv.set("start", "none");
         }
+        self.eof_handled = false;
         let _ = mpv.command(&["loadfile", file_path, "replace"]);
-        self.paused = false;
+        self.paused = start_paused;
         self.sync_os_media();
+        events::request_redraw();
     }
 
-    fn start_mpv_stream(&mut self, info: &StreamInfo, resume_at: f64) {
+    fn start_mpv_stream(&mut self, info: &StreamInfo, resume_at: f64, start_paused: bool) {
         let s = store::settings_snapshot();
         let audio_only = self.active_mode == RenderMode::AudioOnly;
         let selected = streams::playback_stream(
@@ -1655,16 +1690,27 @@ impl PlayerSession {
             return;
         };
         self.apply_playback_props(&mpv);
+        if self.active_mode == RenderMode::PipWindow {
+            let title_str = self
+                .video
+                .as_ref()
+                .map(|v| format!("StreamTube Video — {}", v.title))
+                .unwrap_or_else(|| "StreamTube Video".to_string());
+            mpv.set("title", &title_str);
+        }
+        mpv.set_flag("pause", start_paused);
 
         if resume_at > 1.0 && !info.is_live {
             mpv.set("start", &format!("{resume_at:.2}"));
         } else {
             mpv.set("start", "none");
         }
+        self.eof_handled = false;
         let _ = mpv.command(&["loadfile", &source_url, "replace"]);
-        self.paused = false;
+        self.paused = start_paused;
         self.loading = false;
         self.sync_os_media();
+        events::request_redraw();
     }
 
     fn ensure_mpv(&mut self) -> Option<Arc<Mpv>> {
@@ -1692,61 +1738,99 @@ impl PlayerSession {
             RenderMode::EmbeddedWid => {
                 let surface = match EmbeddedSurface::create() {
                     Ok(surf) => surf,
-                    Err(_) => {
+                    Err(e) => {
                         // Graceful downgrade to inline terminal rendering if embedding fails.
+                        events::toast(format!("WID embed unavailable ({e}) — using Inline"));
                         self.active_mode = RenderMode::InlineTerminal;
                         return self.ensure_mpv();
                     }
                 };
                 let wid = surface.wid_string();
                 self.embed = Some(surface);
-                Mpv::new_native(
-                    &[
-                        ("vo", "gpu"),
+                #[cfg(target_os = "windows")]
+                let opts: Vec<(&str, &str)> = {
+                    // Use `d3d11-flip=no`, `d3d11va-copy`, and `target-colorspace-hint=no` to
+                    // prevent Windows 10/11 DWM flip-model blackouts, resize flicker, and HDR
+                    // pipeline resets inside embedded `--wid` windows.
+                    let win_hwdec = if s.hwdec { "d3d11va-copy" } else { "no" };
+                    vec![
+                        ("vo", "gpu,direct3d"),
+                        ("gpu-api", "d3d11"),
+                        ("d3d11-flip", "no"),
+                        ("target-colorspace-hint", "no"),
                         ("wid", &wid),
-                        ("hwdec", hwdec),
-                        ("keep-open", "no"),
+                        ("hwdec", win_hwdec),
+                        ("keep-open", "yes"),
+                        ("idle", "yes"),
                         ("osc", "no"),
                         ("input-default-bindings", "no"),
                         ("input-vo-keyboard", "no"),
                         ("ytdl", "no"),
-                    ],
-                    emit_ev,
-                )
+                    ]
+                };
+                #[cfg(not(target_os = "windows"))]
+                let opts: Vec<(&str, &str)> = vec![
+                    ("vo", "gpu,x11"),
+                    ("wid", &wid),
+                    ("hwdec", hwdec),
+                    ("keep-open", "yes"),
+                    ("idle", "yes"),
+                    ("osc", "no"),
+                    ("input-default-bindings", "no"),
+                    ("input-vo-keyboard", "no"),
+                    ("ytdl", "no"),
+                ];
+                Mpv::new_native(&opts, emit_ev)
             }
             RenderMode::PipWindow => {
                 // Opens a 2nd side-by-side companion window on the right half of the SAME monitor
                 // hosting the terminal:
-                // - On Windows & Linux X11 (multi-monitor aware): queries the terminal's monitor
-                //   work area and passes exact signed pixel geometry (works even on secondary
-                //   monitors with negative X/Y coordinates).
-                // - On Wayland tiling WMs (niri, Hyprland, Sway): compositor places it natively on
-                //   the active monitor right next to the terminal (50/50 split).
+                // - Windows & Linux X11: passes `--screen=<idx>` + `--geometry={w}x{h}-0+50%`
+                //   (and on Windows snaps exact virtual-desktop coordinates via `SetWindowPos`
+                //   and returns focus to the terminal, handling negative monitor offsets cleanly).
+                // - Wayland (niri, Hyprland, Sway, GNOME, KDE): omits X11 geometry so the
+                //   compositor places the window on the active monitor/workspace natively.
                 let prev_focus = capture_wayland_focused_window();
-                let mon_geom = side_window_geometry_for_active_monitor();
-                let (autofit_val, geom_val) = match &mon_geom {
-                    Some((af, g)) => (af.as_str(), Some(g.as_str())),
-                    None => ("50%x90%", None),
-                };
+                let target = side_window_target_for_active_monitor();
+                let screen_str = target
+                    .as_ref()
+                    .and_then(|t| t.screen_index)
+                    .map(|idx| idx.to_string());
+                let autofit_val = target
+                    .as_ref()
+                    .map(|t| t.autofit.as_str())
+                    .unwrap_or("50%x90%");
+                #[cfg(target_os = "windows")]
+                let vo_str = "gpu,direct3d";
+                #[cfg(not(target_os = "windows"))]
+                let vo_str = "gpu,wlshm,x11";
+
                 let mut opts: Vec<(&str, &str)> = vec![
-                    ("vo", "gpu,wlshm,x11"),
+                    ("vo", vo_str),
                     ("hwdec", hwdec),
                     ("border", "yes"),
                     ("ontop", "no"),
-                    ("force-window", "yes"),
+                    ("force-window", "immediate"),
                     ("autofit", autofit_val),
-                    ("wayland-app-id", WAYLAND_PIP_APP_ID),
                     ("title", &title_str),
-                    ("keep-open", "no"),
+                    ("keep-open", "yes"),
+                    ("idle", "yes"),
                     ("osc", "yes"),
+                    ("input-default-bindings", "yes"),
+                    ("input-vo-keyboard", "yes"),
                     ("ytdl", "no"),
                 ];
-                if let Some(g) = geom_val {
-                    opts.push(("geometry", g));
+                #[cfg(target_os = "linux")]
+                opts.push(("wayland-app-id", WAYLAND_PIP_APP_ID));
+                if let Some(sc) = screen_str.as_deref() {
+                    opts.push(("screen", sc));
+                }
+                if let Some(t) = &target {
+                    opts.push(("geometry", t.geometry.as_str()));
                 }
                 let mpv_res = Mpv::new_native(&opts, emit_ev);
                 if mpv_res.is_ok() {
-                    try_place_side_window_right(&title_str, prev_focus);
+                    try_place_side_window_right(&title_str, prev_focus, target);
                 }
                 mpv_res
             }
@@ -1853,7 +1937,7 @@ impl PlayerSession {
                             self.stream_info = Some((*info).clone());
                             self.upcoming_slate = None;
                             if spawn_network {
-                                self.start_mpv_stream(&info, resume_at);
+                                self.start_mpv_stream(&info, resume_at, false);
                                 if self.captions_enabled && !self.captions.is_empty() {
                                     let idx = self.pick_preferred_caption_index();
                                     self.select_caption_track(idx);
@@ -1895,7 +1979,7 @@ impl PlayerSession {
                                 self.loading = false;
                                 events::toast(t("Playing saved offline copy").to_string());
                                 if spawn_network {
-                                    self.start_mpv_local(&path, resume_at);
+                                    self.start_mpv_local(&path, resume_at, false);
                                 }
                             } else {
                                 self.loading = false;
@@ -2004,6 +2088,7 @@ impl PlayerSession {
                 self.loading = false;
                 self.error = None;
                 self.recover_attempts = 0;
+                self.eof_handled = false;
                 self.sync_os_media();
                 true
             }
@@ -2031,6 +2116,16 @@ impl PlayerSession {
                     ("pause", PropValue::Flag(p)) => {
                         self.paused = p;
                         self.sync_os_media();
+                    }
+                    ("eof-reached", PropValue::Flag(true)) => {
+                        if !self.eof_handled && !self.loop_video {
+                            self.eof_handled = true;
+                            self.save_progress(true);
+                            self.eof_count += 1;
+                            if !self.is_short_mode {
+                                let _ = self.play_next(spawn_network);
+                            }
+                        }
                     }
                     ("volume", PropValue::Double(v)) if v.is_finite() => {
                         self.volume = v.clamp(0.0, 200.0);
@@ -2102,7 +2197,8 @@ impl PlayerSession {
                         self.failed_ids.insert(v.id.clone());
                     }
                     let _ = self.play_next(spawn_network);
-                } else if eof && !self.loop_video {
+                } else if eof && !self.loop_video && !self.eof_handled {
+                    self.eof_handled = true;
                     self.eof_count += 1;
                     if !self.is_short_mode {
                         let _ = self.play_next(spawn_network);
@@ -2111,8 +2207,15 @@ impl PlayerSession {
                 true
             }
             MpvEvent::Shutdown => {
-                self.mpv = None;
+                // Handle user closing the Mode B Side Window (X) or an unexpected VO teardown
+                // without stalling the TUI thread or leaving a stuck black Mode A overlay.
+                let was_pip = self.active_mode == RenderMode::PipWindow;
+                self.paused = true;
+                self.teardown_engine();
                 self.sync_os_media();
+                if was_pip && self.video.is_some() {
+                    events::toast(t("Video window closed — press Space to reopen or [v] to switch mode").to_string());
+                }
                 true
             }
         }
@@ -2203,6 +2306,26 @@ impl PlayerSession {
                     drop(old_embed);
                 });
         }
+    }
+
+    /// Synchronously stops playback and destroys `libmpv` before its native `--wid` surface.
+    /// Used during app exit (`PlayerManager::shutdown_all`) so the process never terminates
+    /// mid-GPU/Win32 teardown.
+    pub fn teardown_engine_sync(&mut self) {
+        self.save_progress(true);
+        self.player_id = NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed);
+        if let Some(embed) = &mut self.embed {
+            embed.set_visible(false);
+        }
+        let old_mpv = self.mpv.take();
+        let old_embed = self.embed.take();
+        self.inline_grid = None;
+        self.latest_kitty_frame = None;
+        self.last_inline_size = (0, 0);
+        self.last_inline_serial = 0;
+        idle_inhibit::release();
+        drop(old_mpv);
+        drop(old_embed);
     }
 }
 
@@ -2423,10 +2546,10 @@ impl PlayerManager {
         false
     }
 
-    /// Stops and cleans up every running engine on app exit.
+    /// Stops and cleans up every running engine synchronously on app exit.
     pub fn shutdown_all(&mut self) {
         for sess in self.sessions.values_mut() {
-            sess.teardown_engine();
+            sess.teardown_engine_sync();
         }
         self.sessions.clear();
         #[cfg(windows)]
@@ -2577,6 +2700,32 @@ mod tests {
         assert_ne!(old_pid, new_pid);
         // Stale Shutdown event from the torn-down engine must be ignored!
         assert!(!mgr.route_mpv_event(old_pid, MpvEvent::Shutdown, false));
+    }
+
+    #[test]
+    fn keep_open_eof_reached_advances_once_and_shutdown_pauses_cleanly() {
+        let mut sess = PlayerSession::new(1, false);
+        sess.active_mode = RenderMode::PipWindow;
+        sess.is_short_mode = true;
+        sess.paused = false;
+
+        // With `keep-open=yes`, `eof-reached=true` increments `eof_count` once; a trailing
+        // `EndFile { eof: true }` must not double-count.
+        assert!(sess.handle_mpv_event(MpvEvent::Prop("eof-reached", PropValue::Flag(true)), false));
+        assert_eq!(sess.eof_count, 1);
+        assert!(sess.handle_mpv_event(MpvEvent::EndFile { eof: true, error: None }, false));
+        assert_eq!(sess.eof_count, 1);
+
+        // Seeking clears `eof_handled` so a subsequent EOF counts normally.
+        sess.seek_to(0.0);
+        assert!(sess.handle_mpv_event(MpvEvent::Prop("eof-reached", PropValue::Flag(true)), false));
+        assert_eq!(sess.eof_count, 2);
+
+        // Closing the Mode B window (`MpvEvent::Shutdown`) marks session paused and rotates ID.
+        let before_pid = sess.player_id;
+        assert!(sess.handle_mpv_event(MpvEvent::Shutdown, false));
+        assert!(sess.paused);
+        assert_ne!(sess.player_id, before_pid);
     }
 
     #[test]

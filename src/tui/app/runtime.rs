@@ -102,6 +102,8 @@ fn install_panic_hook() {
 /// Starts the 0%-idle-CPU event-driven TUI loop.
 pub fn run_tui(initial_incognito: bool) -> Result<()> {
     install_panic_hook();
+    // Capture the host terminal window handle early before any native `mpv` window spawns.
+    crate::tui::video_embed::capture_host_terminal_handle();
     let (work_tx, work_rx) = unbounded::<WorkResult>();
     let bus_rx = events::subscribe();
 

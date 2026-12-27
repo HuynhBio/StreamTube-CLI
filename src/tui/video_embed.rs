@@ -172,20 +172,44 @@ pub fn parse_niri_focused_window_id(json: &str) -> Option<u64> {
     v.get("id").and_then(|id| id.as_u64())
 }
 
-/// Computes `(autofit, geometry)` for the right half of the monitor currently hosting the
-/// terminal window, so multi-monitor setups (including negative X/Y monitor offsets) always
-/// open the 2nd `Side Win` window on the SAME monitor as the terminal.
-pub fn side_window_geometry_for_active_monitor() -> Option<(String, String)> {
+/// Target geometry for opening Mode B (`Side Win`) on the right half of the active monitor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SideWindowTarget {
+    /// Exact virtual-desktop pixel rectangle for the right half of the active monitor.
+    pub rect: PixelRect,
+    /// Optional 0-based monitor index for `mpv --screen=<idx>`.
+    pub screen_index: Option<usize>,
+    /// `mpv --autofit` value (`"{w}x{h}"`).
+    pub autofit: String,
+    /// Relative `mpv --geometry` value (`"{w}x{h}-0+50%"` on target `--screen`).
+    pub geometry: String,
+}
+
+/// Captures and caches the host terminal window handle early at TUI startup, before any
+/// native `mpv` window is created, so switching Mode B -> Mode A never latches onto an `mpv` window.
+pub fn capture_host_terminal_handle() {
     #[cfg(target_os = "windows")]
     {
-        windows_impl::active_monitor_right_half().map(format_side_window_geometry)
+        let _ = windows_impl::find_terminal_hwnd();
+    }
+}
+
+/// Computes the active monitor target for Mode B (`Side Win`) so multi-monitor setups
+/// (including monitors positioned left/above primary with negative X/Y coordinates)
+/// always open the 2nd video window on the right half of the SAME monitor as the terminal.
+pub fn side_window_target_for_active_monitor() -> Option<SideWindowTarget> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::active_monitor_target()
+            .map(|(idx, work)| build_side_window_target(work, idx))
     }
     #[cfg(target_os = "linux")]
     {
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
             return None;
         }
-        linux_impl::X11Surface::active_monitor_right_half().map(format_side_window_geometry)
+        linux_impl::X11Surface::active_monitor_target()
+            .map(|(idx, work)| build_side_window_target(work, Some(idx)))
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
@@ -193,54 +217,95 @@ pub fn side_window_geometry_for_active_monitor() -> Option<(String, String)> {
     }
 }
 
-/// Formats a monitor work-area `PixelRect` into `(autofit, mpv_geometry)` for the right half
-/// of that monitor (preserving `+`/`-` signs for monitors positioned left/above primary).
-pub fn format_side_window_geometry(monitor_work: PixelRect) -> (String, String) {
+/// Builds a [`SideWindowTarget`] for the right half of `monitor_work`.
+///
+/// Uses `--screen=<idx>` + `--geometry={w}x{h}-0+50%` (right-aligned, vertically centered on
+/// that specific monitor) instead of raw `-X` pixel offsets, because `mpv` interprets `-X`
+/// as an offset from the right edge of screen 0 rather than a negative virtual coordinate.
+pub fn build_side_window_target(
+    monitor_work: PixelRect,
+    screen_index: Option<usize>,
+) -> SideWindowTarget {
     let w = (monitor_work.width / 2).max(320);
     let h = ((monitor_work.height as u64 * 92) / 100).max(240) as u32;
     let x = monitor_work.x + (monitor_work.width.saturating_sub(w) as i32);
     let y = monitor_work.y + ((monitor_work.height.saturating_sub(h) / 2) as i32);
-    (format!("{w}x{h}"), format!("{w}x{h}{x:+}{y:+}"))
+    let rect = PixelRect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    let autofit = format!("{w}x{h}");
+    // When we know the target monitor's `--screen=<idx>`, `-0+50%` aligns cleanly to that
+    // monitor's right edge regardless of whether its virtual desktop X/Y is positive or negative.
+    // Without `--screen`, use explicit signed `+-X+-Y` syntax (`+-` for negative coords in mpv).
+    let geometry = if screen_index.is_some() {
+        format!("{w}x{h}-0+50%")
+    } else {
+        format!("{w}x{h}+{x}+{y}")
+    };
+    SideWindowTarget {
+        rect,
+        screen_index,
+        autofit,
+        geometry,
+    }
 }
 
-/// Parses `xrandr --listmonitors` output into monitor rectangles `(x, y, width, height)`.
+/// Parses `xrandr --listmonitors` output into monitor rectangles `(x, y, width, height)`,
+/// supporting both positive and negative X/Y offsets (e.g. `1920/527x1080/296-1920+0`).
 pub fn parse_xrandr_monitors(output: &str) -> Vec<PixelRect> {
     let mut out = Vec::new();
     for line in output.lines() {
-        // Example token: `1920/527x1080/296+1920+0`
         for token in line.split_whitespace() {
-            if let Some((wh, rest)) = token.split_once('+')
-                && let Some((w_part, h_part)) = wh.split_once('x')
-                && let Some((x_part, y_part)) = rest.split_once('+')
-            {
-                let w = w_part.split('/').next().and_then(|s| s.parse::<u32>().ok());
-                let h = h_part.split('/').next().and_then(|s| s.parse::<u32>().ok());
-                let x = x_part.parse::<i32>().ok();
-                let y = y_part.parse::<i32>().ok();
-                if let (Some(width), Some(height), Some(x), Some(y)) = (w, h, x, y)
-                    && width > 0
-                    && height > 0
-                {
-                    out.push(PixelRect { x, y, width, height });
-                }
+            if let Some(rect) = parse_xrandr_geom_token(token) {
+                out.push(rect);
+                break;
             }
         }
     }
     out
 }
 
-/// Picks the monitor rectangle containing point `(px, py)`, falling back to the first monitor.
-pub fn pick_monitor_for_point(monitors: &[PixelRect], px: i32, py: i32) -> Option<PixelRect> {
+fn parse_xrandr_geom_token(token: &str) -> Option<PixelRect> {
+    // Format: `<w>[/<mm_w>]x<h>[/<mm_h>][+-]<x>[+-]<y>`
+    let x_sep = token.find('x')?;
+    let w_raw = &token[..x_sep];
+    let after_x = &token[x_sep + 1..];
+    let off_pos = after_x.find(['+', '-'])?;
+    let h_raw = &after_x[..off_pos];
+    let offsets = &after_x[off_pos..];
+    // Find second sign (`+` or `-`) after index 0.
+    let y_rel = offsets[1..].find(['+', '-'])? + 1;
+    let x_str = &offsets[..y_rel];
+    let y_str = &offsets[y_rel..];
+
+    let width = w_raw.split('/').next()?.parse::<u32>().ok()?;
+    let height = h_raw.split('/').next()?.parse::<u32>().ok()?;
+    let x = x_str.parse::<i32>().ok()?;
+    let y = y_str.parse::<i32>().ok()?;
+    (width > 0 && height > 0).then_some(PixelRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// Picks the `(monitor_index, monitor_rect)` containing point `(px, py)`, falling back to monitor 0.
+pub fn pick_monitor_for_point(monitors: &[PixelRect], px: i32, py: i32) -> Option<(usize, PixelRect)> {
     monitors
         .iter()
         .copied()
-        .find(|m| {
+        .enumerate()
+        .find(|(_, m)| {
             px >= m.x
                 && px < m.x + (m.width as i32)
                 && py >= m.y
                 && py < m.y + (m.height as i32)
         })
-        .or_else(|| monitors.first().copied())
+        .or_else(|| monitors.first().copied().map(|m| (0, m)))
 }
 
 /// Captures the currently focused `niri` window ID (the user's terminal) right before
@@ -260,12 +325,27 @@ pub fn capture_wayland_focused_window() -> Option<u64> {
     None
 }
 
-/// Places the 2nd side-by-side video window cleanly on the right on `niri` (tiled 50% column
-/// right next to the terminal) and restores keyboard focus to the host terminal.
-/// On Hyprland, Sway, i3, leftwm, and desktop environments, tiling/geometry already handles it.
-pub fn try_place_side_window_right(window_title: &str, restore_focus_id: Option<u64>) {
+/// Places the 2nd side-by-side video window cleanly on the right half of the active monitor
+/// and returns keyboard focus to the host terminal:
+/// - **Windows**: Locates our process's `mpv` window, snaps it via `SetWindowPos` to exact
+///   virtual-desktop coordinates (works across all multi-monitor arrangements & negative offsets),
+///   and restores focus to the host terminal `HWND`.
+/// - **Linux `niri`**: Sets the tiled companion column width to `50%` and focuses the terminal.
+pub fn try_place_side_window_right(
+    window_title: &str,
+    restore_focus_id: Option<u64>,
+    target: Option<SideWindowTarget>,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = restore_focus_id;
+        if let Some(target) = target {
+            windows_impl::place_side_window_on_monitor(window_title, target.rect);
+        }
+    }
     #[cfg(target_os = "linux")]
     {
+        let _ = target;
         if std::env::var_os("NIRI_SOCKET").is_some() {
             let title = window_title.to_string();
             let _ = std::thread::Builder::new()
@@ -285,8 +365,6 @@ pub fn try_place_side_window_right(window_title: &str, restore_focus_id: Option<
                         let json = String::from_utf8_lossy(&out.stdout);
                         if let Some(id) = find_niri_window_id(&json, &title) {
                             let id_s = id.to_string();
-                            // Keep tiled as the right-hand companion column (50% width) and
-                            // return keyboard focus to the terminal so TUI controls stay active.
                             let _ = std::process::Command::new("niri")
                                 .args(["msg", "action", "set-window-width", "--id", &id_s, "50%"])
                                 .output();
@@ -309,9 +387,9 @@ pub fn try_place_side_window_right(window_title: &str, restore_focus_id: Option<
                 });
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = (window_title, restore_focus_id);
+        let _ = (window_title, restore_focus_id, target);
     }
 }
 
@@ -416,28 +494,35 @@ mod windows_impl {
     use anyhow::{Result, anyhow};
     use parking_lot::Mutex;
     use ratatui::layout::Rect;
+    use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, OnceLock};
     use std::thread::JoinHandle;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BLACK_BRUSH, ClientToScreen, GetMonitorInfoW, GetStockObject, HBRUSH,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        BLACK_BRUSH, ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, GetStockObject, HBRUSH,
+        HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
     use windows::Win32::System::Console::GetConsoleWindow;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_ROOT, GetAncestor,
-        GetClientRect, GetForegroundWindow, GetMessageW, HWND_TOP, IsIconic, IsWindow,
-        IsWindowVisible, KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-        SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos,
-        ShowWindow, TranslateMessage, WM_APP, WM_DESTROY, WM_MOUSEACTIVATE, WM_NCHITTEST,
+        CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+        DispatchMessageW, EnumChildWindows, EnumWindows, GA_ROOT, GetAncestor, GetClassNameW,
+        GetClientRect, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, KillTimer, MSG,
+        PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+        SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+        TranslateMessage, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST,
         WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
-    use windows::core::PCWSTR;
+    use windows::core::{BOOL, PCWSTR};
 
     static CLASS_ATOM: OnceLock<u16> = OnceLock::new();
+    /// Cached host terminal `HWND` captured early at startup so switching Mode B -> Mode A
+    /// never accidentally latches onto our own `mpv` window.
+    static HOST_TERMINAL_HWND: AtomicIsize = AtomicIsize::new(0);
 
     const WM_STUBE_SYNC: u32 = WM_APP + 1;
     const WM_STUBE_DESTROY: u32 = WM_APP + 2;
@@ -445,6 +530,7 @@ mod windows_impl {
     const MA_NOACTIVATE: isize = 3;
     const HTTRANSPARENT: isize = -1;
 
+    const CLASS_NAME_STR: &str = "StreamTubeVidOvl";
     const CLASS_NAME_UTF16: &[u16] = &[
         b'S' as u16, b't' as u16, b'r' as u16, b'e' as u16, b'a' as u16, b'm' as u16, b'T' as u16,
         b'u' as u16, b'b' as u16, b'e' as u16, b'V' as u16, b'i' as u16, b'd' as u16, b'O' as u16,
@@ -480,6 +566,8 @@ mod windows_impl {
             // Never steal focus or intercept clicks from the host terminal.
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE),
             WM_NCHITTEST => LRESULT(HTTRANSPARENT),
+            // Let libmpv's D3D11/OpenGL swapchain own every pixel without GDI black-flash erasures.
+            WM_ERASEBKGND => LRESULT(1),
             WM_DESTROY => {
                 // SAFETY: Terminates this dedicated overlay thread's GetMessageW loop cleanly.
                 unsafe { PostQuitMessage(0) };
@@ -490,8 +578,39 @@ mod windows_impl {
         }
     }
 
-    /// Returns the work area (`rcWork`, excluding taskbar) of the monitor hosting the terminal.
-    pub(super) fn active_monitor_right_half() -> Option<PixelRect> {
+    fn is_own_process_window(hwnd: HWND) -> bool {
+        // SAFETY: Read-only Win32 PID query.
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pid != 0 && pid == GetCurrentProcessId()
+        }
+    }
+
+    struct MonitorSearch {
+        target: HMONITOR,
+        current_idx: usize,
+        found_idx: Option<usize>,
+    }
+
+    unsafe extern "system" fn enum_monitors_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `lparam` points to stack-local `MonitorSearch` for the duration of `EnumDisplayMonitors`.
+        let st = unsafe { &mut *(lparam.0 as *mut MonitorSearch) };
+        if hmon == st.target {
+            st.found_idx = Some(st.current_idx);
+            return BOOL(0);
+        }
+        st.current_idx += 1;
+        BOOL(1)
+    }
+
+    /// Returns `(mpv_screen_index, rcWork)` for the monitor currently hosting the terminal.
+    pub(super) fn active_monitor_target() -> Option<(Option<usize>, PixelRect)> {
         let hwnd = find_terminal_hwnd()?;
         // SAFETY: Read-only Win32 monitor metadata query for a valid HWND.
         unsafe {
@@ -509,45 +628,249 @@ mod windows_impl {
             let r = info.rcWork;
             let w = (r.right - r.left).max(0) as u32;
             let h = (r.bottom - r.top).max(0) as u32;
-            (w >= 320 && h >= 240).then_some(PixelRect {
-                x: r.left,
-                y: r.top,
-                width: w,
-                height: h,
-            })
+            if w < 320 || h < 240 {
+                return None;
+            }
+            let mut search = MonitorSearch {
+                target: hmon,
+                current_idx: 0,
+                found_idx: None,
+            };
+            let _ = EnumDisplayMonitors(
+                None,
+                None,
+                Some(enum_monitors_proc),
+                LPARAM(&mut search as *mut MonitorSearch as isize),
+            );
+            Some((
+                search.found_idx,
+                PixelRect {
+                    x: r.left,
+                    y: r.top,
+                    width: w,
+                    height: h,
+                },
+            ))
         }
     }
 
     /// Finds the host terminal window (Alacritty, Windows Terminal, WezTerm, or ConHost).
+    /// Caches the validated HWND and rejects windows belonging to our own process so switching
+    /// from Mode B (`Side Win`) to Mode A (`EmbeddedWid`) never picks our own `mpv` window.
     pub(super) fn find_terminal_hwnd() -> Option<HWND> {
         // SAFETY: Querying console/foreground window handles is read-only Win32 metadata.
         unsafe {
-            // 1. Prefer a visible console window first (exact match for ConHost / classic terminals
-            //    even if another window briefly has focus at startup).
+            let cached_raw = HOST_TERMINAL_HWND.load(Ordering::Relaxed);
+            if cached_raw != 0 {
+                let cached = HWND(cached_raw as *mut std::ffi::c_void);
+                if IsWindow(Some(cached)).as_bool() && !is_own_process_window(cached) {
+                    return Some(cached);
+                }
+            }
+
+            // 1. Prefer a visible console window first (exact match for ConHost / classic terminals).
             let con = GetConsoleWindow();
-            if !con.0.is_null() && IsWindow(Some(con)).as_bool() && IsWindowVisible(con).as_bool() {
+            if !con.0.is_null()
+                && IsWindow(Some(con)).as_bool()
+                && IsWindowVisible(con).as_bool()
+                && !is_own_process_window(con)
+            {
                 let root = GetAncestor(con, GA_ROOT);
-                if !root.0.is_null() {
-                    return Some(root);
-                }
-                return Some(con);
+                let chosen = if !root.0.is_null() { root } else { con };
+                HOST_TERMINAL_HWND.store(chosen.0 as isize, Ordering::Relaxed);
+                return Some(chosen);
             }
+
             // 2. For ConPTY terminals (Windows Terminal, Alacritty, WezTerm) where GetConsoleWindow()
-            //    is hidden or null, use the active visible top-level foreground window.
+            //    is hidden or null, use the active visible top-level foreground window (not our own PID).
             let fg = GetForegroundWindow();
-            if !fg.0.is_null() && IsWindow(Some(fg)).as_bool() && IsWindowVisible(fg).as_bool() {
+            if !fg.0.is_null()
+                && IsWindow(Some(fg)).as_bool()
+                && IsWindowVisible(fg).as_bool()
+                && !is_own_process_window(fg)
+            {
                 let root = GetAncestor(fg, GA_ROOT);
-                if !root.0.is_null() {
-                    return Some(root);
-                }
-                return Some(fg);
+                let chosen = if !root.0.is_null() { root } else { fg };
+                HOST_TERMINAL_HWND.store(chosen.0 as isize, Ordering::Relaxed);
+                return Some(chosen);
             }
+
             // 3. Last-resort fallback to the console HWND if it exists.
             if !con.0.is_null() && IsWindow(Some(con)).as_bool() {
                 return Some(con);
             }
             None
         }
+    }
+
+    struct SideWinSearch {
+        pid: u32,
+        title_prefix: String,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn find_own_mpv_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to stack-local `SideWinSearch` during `EnumWindows`.
+        let st = unsafe { &mut *(lparam.0 as *mut SideWinSearch) };
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != st.pid {
+                return BOOL(1);
+            }
+            let mut cls_buf = [0u16; 64];
+            let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+            if cls == CLASS_NAME_STR {
+                return BOOL(1);
+            }
+            let mut title_buf = [0u16; 256];
+            let title_len = GetWindowTextW(hwnd, &mut title_buf) as usize;
+            let title = String::from_utf16_lossy(&title_buf[..title_len]);
+            if title.starts_with(&st.title_prefix) || title.starts_with("StreamTube Video") {
+                st.found = Some(hwnd);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+    }
+
+    /// Snaps our newly created Mode B `mpv` window onto the exact virtual-desktop right half
+    /// of the active monitor (works for positive and negative monitor coordinates & mixed DPI)
+    /// and returns keyboard focus to the host terminal.
+    pub(super) fn place_side_window_on_monitor(window_title: &str, target: PixelRect) {
+        let title_prefix = window_title.chars().take(48).collect::<String>();
+        let term_raw = find_terminal_hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        let _ = std::thread::Builder::new()
+            .name("win-side-win".into())
+            .spawn(move || {
+                // SAFETY: `GetCurrentProcessId` is thread-safe.
+                let pid = unsafe { GetCurrentProcessId() };
+                for _ in 0..40 {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    let mut search = SideWinSearch {
+                        pid,
+                        title_prefix: title_prefix.clone(),
+                        found: None,
+                    };
+                    // SAFETY: Enumerates top-level windows to locate our own process's mpv window.
+                    unsafe {
+                        let _ = EnumWindows(
+                            Some(find_own_mpv_window_proc),
+                            LPARAM(&mut search as *mut SideWinSearch as isize),
+                        );
+                    }
+                    if let Some(mpv_hwnd) = search.found {
+                        // SAFETY: Moves our own process's mpv window into exact virtual-desktop bounds
+                        // without stealing focus from the terminal.
+                        unsafe {
+                            let _ = SetWindowPos(
+                                mpv_hwnd,
+                                Some(HWND_TOP),
+                                target.x,
+                                target.y,
+                                (target.width as i32).max(320),
+                                (target.height as i32).max(240),
+                                SWP_NOACTIVATE,
+                            );
+                            if term_raw != 0 {
+                                let term_hwnd = HWND(term_raw as *mut std::ffi::c_void);
+                                if IsWindow(Some(term_hwnd)).as_bool() {
+                                    let _ = SetForegroundWindow(term_hwnd);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+            });
+    }
+
+    struct ViewportChildSearch {
+        owner_rect: RECT,
+        best: Option<RECT>,
+    }
+
+    unsafe extern "system" fn enum_terminal_viewport_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to stack-local `ViewportChildSearch` during `EnumChildWindows`.
+        let st = unsafe { &mut *(lparam.0 as *mut ViewportChildSearch) };
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut cls_buf = [0u16; 96];
+            let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+            let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+            // Windows Terminal hosts its terminal surface inside `DesktopWindowContentBridge` /
+            // `TermControl` below the top tab strip.
+            if cls.contains("DesktopWindowContentBridge") || cls.contains("TermControl") {
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r).is_ok() {
+                    let ow = st.owner_rect.right - st.owner_rect.left;
+                    let oh = st.owner_rect.bottom - st.owner_rect.top;
+                    let rw = r.right - r.left;
+                    let rh = r.bottom - r.top;
+                    // Must cover most of the width and sit cleanly below a top tab bar.
+                    if rw >= (ow * 80) / 100
+                        && rh >= (oh * 60) / 100
+                        && r.top > st.owner_rect.top + 8
+                        && r.top < st.owner_rect.top + 120
+                    {
+                        let better = st.best.is_none_or(|b| {
+                            (rw as i64 * rh as i64) > ((b.right - b.left) as i64 * (b.bottom - b.top) as i64)
+                        });
+                        if better {
+                            st.best = Some(r);
+                        }
+                    }
+                }
+            }
+            BOOL(1)
+        }
+    }
+
+    /// Computes the screen-space `(left, top, width, height)` of the host terminal's text grid,
+    /// accounting for Windows Terminal's top tab bar when present.
+    unsafe fn terminal_viewport_screen_rect(owner: HWND) -> Option<(i32, i32, u32, u32)> {
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(owner, &mut client) }.is_err() {
+            return None;
+        }
+        let cw = (client.right - client.left).max(0) as u32;
+        let ch = (client.bottom - client.top).max(0) as u32;
+        if cw < 16 || ch < 16 {
+            return None;
+        }
+        let mut top_left = POINT { x: 0, y: 0 };
+        if !unsafe { ClientToScreen(owner, &mut top_left) }.as_bool() {
+            return None;
+        }
+        let owner_screen = RECT {
+            left: top_left.x,
+            top: top_left.y,
+            right: top_left.x + cw as i32,
+            bottom: top_left.y + ch as i32,
+        };
+        let mut search = ViewportChildSearch {
+            owner_rect: owner_screen,
+            best: None,
+        };
+        let _ = unsafe {
+            EnumChildWindows(
+                Some(owner),
+                Some(enum_terminal_viewport_proc),
+                LPARAM(&mut search as *mut ViewportChildSearch as isize),
+            )
+        };
+        if let Some(vp) = search.best {
+            let vw = (vp.right - vp.left).max(16) as u32;
+            let vh = (vp.bottom - vp.top).max(16) as u32;
+            return Some((vp.left, vp.top, vw, vh));
+        }
+        Some((top_left.x, top_left.y, cw, ch))
     }
 
     fn apply_bounds_on_ui_thread(
@@ -572,27 +895,17 @@ mod windows_impl {
                 }
                 return;
             }
-            let mut client = RECT::default();
-            if GetClientRect(owner, &mut client).is_err() {
-                return;
-            }
-            let cw = (client.right - client.left).max(0) as u32;
-            let ch = (client.bottom - client.top).max(0) as u32;
-            if cw < 16 || ch < 16 {
+            let Some((vp_x, vp_y, cw, ch)) = terminal_viewport_screen_rect(owner) else {
                 if *is_shown {
                     let _ = ShowWindow(overlay, SW_HIDE);
                     *is_shown = false;
                 }
                 return;
-            }
+            };
             let px = cell_rect_to_pixels(desired.cell, desired.term_cols, desired.term_rows, cw, ch);
-            let mut origin = POINT { x: px.x, y: px.y };
-            if !ClientToScreen(owner, &mut origin).as_bool() {
-                return;
-            }
             let next = (
-                origin.x,
-                origin.y,
+                vp_x + px.x,
+                vp_y + px.y,
                 (px.width as i32).max(16),
                 (px.height as i32).max(16),
             );
@@ -636,9 +949,10 @@ mod windows_impl {
                 .name("win-vid-overlay".into())
                 .spawn(move || {
                     let owner_hwnd = owner_raw.as_hwnd();
-                    // SAFETY: Registers a minimal Win32 class once and creates a borderless
-                    // `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT` popup owned by
-                    // `owner_hwnd` on this dedicated UI thread.
+                    // SAFETY: Registers a minimal Win32 class with `CS_OWNDC` once and creates a
+                    // borderless `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` popup owned by `owner_hwnd`
+                    // on this dedicated UI thread (no `WS_EX_TRANSPARENT`, avoiding DWM DXGI glitches;
+                    // click-through is handled cleanly via `WM_NCHITTEST => HTTRANSPARENT`).
                     let create_res: Result<HWND> = unsafe {
                         let hmodule = match GetModuleHandleW(None) {
                             Ok(m) => m,
@@ -652,6 +966,7 @@ mod windows_impl {
                             let black = HBRUSH(GetStockObject(BLACK_BRUSH).0);
                             let wc = WNDCLASSEXW {
                                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                                style: CS_OWNDC | CS_HREDRAW | CS_VREDRAW,
                                 lpfnWndProc: Some(overlay_wnd_proc),
                                 hInstance: hinst,
                                 hbrBackground: black,
@@ -661,7 +976,7 @@ mod windows_impl {
                             RegisterClassExW(&wc)
                         });
                         CreateWindowExW(
-                            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                             PCWSTR(CLASS_NAME_UTF16.as_ptr()),
                             PCWSTR::null(),
                             WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
@@ -707,7 +1022,7 @@ mod windows_impl {
                                         &mut is_shown,
                                     );
                                     if snap.show && !timer_active {
-                                        let _ = SetTimer(Some(overlay), TRACK_TIMER_ID, 120, None);
+                                        let _ = SetTimer(Some(overlay), TRACK_TIMER_ID, 80, None);
                                         timer_active = true;
                                     } else if !snap.show && timer_active {
                                         let _ = KillTimer(Some(overlay), TRACK_TIMER_ID);
@@ -835,7 +1150,7 @@ mod linux_impl {
     }
 
     impl X11Surface {
-        pub(super) fn active_monitor_right_half() -> Option<PixelRect> {
+        pub(super) fn active_monitor_target() -> Option<(usize, PixelRect)> {
             let out = std::process::Command::new("xrandr")
                 .arg("--listmonitors")
                 .output()
@@ -859,8 +1174,14 @@ mod linux_impl {
                         .map(|r| r.focus)
                         .filter(|&w| w > 1)
                 })?;
+            let (cx, cy) = conn
+                .get_geometry(win)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|g| ((g.width / 2) as i16, (g.height / 2) as i16))
+                .unwrap_or((0, 0));
             let coords = conn
-                .translate_coordinates(win, root, 0, 0)
+                .translate_coordinates(win, root, cx, cy)
                 .ok()
                 .and_then(|c| c.reply().ok())?;
             pick_monitor_for_point(&monitors, coords.dst_x as i32, coords.dst_y as i32)
@@ -893,6 +1214,7 @@ mod linux_impl {
             let child = conn.generate_id()?;
             let aux = CreateWindowAux::new()
                 .background_pixel(screen.black_pixel)
+                .border_pixel(0)
                 .event_mask(EventMask::NO_EVENT);
             conn.create_window(
                 COPY_DEPTH_FROM_PARENT,
@@ -920,27 +1242,48 @@ mod linux_impl {
             self.child
         }
 
+        fn compute_child_geom(&self, cell: Rect, term_cols: u16, term_rows: u16) -> Option<(i32, i32, u32, u32)> {
+            let reply = self
+                .conn
+                .get_geometry(self.parent)
+                .ok()
+                .and_then(|c| c.reply().ok())?;
+            let parent_w = reply.width as u32;
+            let parent_h = reply.height as u32;
+            // Prefer exact TIOCGWINSZ text-area pixels when reported by the terminal so
+            // tab bars / menu bars / padding don't shift the embedded video upward.
+            let (grid_w, grid_h, off_x, off_y) = match crossterm::terminal::window_size() {
+                Ok(ws) if ws.width > 0 && ws.height > 0 && (ws.width as u32) <= parent_w && (ws.height as u32) <= parent_h => {
+                    let gw = ws.width as u32;
+                    let gh = ws.height as u32;
+                    let ox = ((parent_w - gw) / 2) as i32;
+                    // Top chrome (menubar/tabbar) sits above the text grid; symmetrical padding is tiny.
+                    let oy = if parent_h - gh > 24 {
+                        (parent_h - gh) as i32
+                    } else {
+                        ((parent_h - gh) / 2) as i32
+                    };
+                    (gw, gh, ox, oy)
+                }
+                _ => (parent_w, parent_h, 0, 0),
+            };
+            let px = cell_rect_to_pixels(cell, term_cols, term_rows, grid_w, grid_h);
+            Some((
+                off_x + px.x,
+                off_y + px.y,
+                px.width.max(16),
+                px.height.max(16),
+            ))
+        }
+
         pub(super) fn sync(&mut self, cell: Rect, term_cols: u16, term_rows: u16, show: bool) {
             if !show {
                 self.set_visible(false);
                 return;
             }
-            let Some(reply) = self
-                .conn
-                .get_geometry(self.parent)
-                .ok()
-                .and_then(|c| c.reply().ok())
-            else {
+            let Some(geom) = self.compute_child_geom(cell, term_cols, term_rows) else {
                 return;
             };
-            let px = cell_rect_to_pixels(
-                cell,
-                term_cols,
-                term_rows,
-                reply.width as u32,
-                reply.height as u32,
-            );
-            let geom = (px.x, px.y, px.width.max(16), px.height.max(16));
             self.last_geom = geom;
             let aux = ConfigureWindowAux::new()
                 .x(geom.0)
@@ -953,22 +1296,9 @@ mod linux_impl {
         }
 
         pub(super) fn track_owner_position(&mut self, cell: Rect, term_cols: u16, term_rows: u16) {
-            let Some(reply) = self
-                .conn
-                .get_geometry(self.parent)
-                .ok()
-                .and_then(|c| c.reply().ok())
-            else {
+            let Some(geom) = self.compute_child_geom(cell, term_cols, term_rows) else {
                 return;
             };
-            let px = cell_rect_to_pixels(
-                cell,
-                term_cols,
-                term_rows,
-                reply.width as u32,
-                reply.height as u32,
-            );
-            let geom = (px.x, px.y, px.width.max(16), px.height.max(16));
             if geom != self.last_geom {
                 self.last_geom = geom;
                 let aux = ConfigureWindowAux::new()
@@ -1049,23 +1379,33 @@ mod tests {
     #[test]
     fn computes_multi_monitor_side_window_geometry_including_negative_offsets() {
         let xrandr = "\
-Monitors: 2
+Monitors: 3
  0: +*DP-1 1920/527x1080/296+0+0  DP-1
  1: +HDMI-1 2560/597x1440/336+1920+0  HDMI-1
+ 2: +DP-2 1920/527x1080/296-1920+0  DP-2
 ";
         let mons = parse_xrandr_monitors(xrandr);
-        assert_eq!(mons.len(), 2);
-        let m2 = pick_monitor_for_point(&mons, 2100, 200).unwrap();
-        assert_eq!(m2, PixelRect { x: 1920, y: 0, width: 2560, height: 1440 });
-        let (af, geom) = format_side_window_geometry(m2);
-        assert_eq!(af, "1280x1324");
-        assert_eq!(geom, "1280x1324+3200+58");
+        assert_eq!(mons.len(), 3);
 
-        // Monitor positioned to the LEFT of primary (negative X coordinate).
-        let left_mon = PixelRect { x: -1920, y: 0, width: 1920, height: 1040 };
-        let (af_l, geom_l) = format_side_window_geometry(left_mon);
-        assert_eq!(af_l, "960x956");
-        assert_eq!(geom_l, "960x956-960+42");
+        // Right secondary monitor (+1920, 0) -> screen_index = 1
+        let (idx2, m2) = pick_monitor_for_point(&mons, 2100, 200).unwrap();
+        assert_eq!(idx2, 1);
+        assert_eq!(m2, PixelRect { x: 1920, y: 0, width: 2560, height: 1440 });
+        let t2 = build_side_window_target(m2, Some(idx2));
+        assert_eq!(t2.screen_index, Some(1));
+        assert_eq!(t2.autofit, "1280x1324");
+        assert_eq!(t2.geometry, "1280x1324-0+50%");
+        assert_eq!(t2.rect, PixelRect { x: 3200, y: 58, width: 1280, height: 1324 });
+
+        // Left secondary monitor (-1920, 0) -> screen_index = 2, exact negative virtual rect!
+        let (idx3, m3) = pick_monitor_for_point(&mons, -500, 300).unwrap();
+        assert_eq!(idx3, 2);
+        assert_eq!(m3, PixelRect { x: -1920, y: 0, width: 1920, height: 1080 });
+        let t3 = build_side_window_target(m3, Some(idx3));
+        assert_eq!(t3.screen_index, Some(2));
+        assert_eq!(t3.autofit, "960x993");
+        assert_eq!(t3.geometry, "960x993-0+50%");
+        assert_eq!(t3.rect, PixelRect { x: -960, y: 43, width: 960, height: 993 });
     }
 }
 

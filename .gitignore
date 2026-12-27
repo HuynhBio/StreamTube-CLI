@@ -11,3 +11,9 @@ offline/
 third_party/mpv/*.dll
 third_party/vulkan/*.dll
 
+# Graphify generated files
+graphify-out/
+.graphify*
+.agents/rules/graphify.md
+.agents/workflows/graphify.md
+
