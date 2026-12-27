@@ -121,8 +121,29 @@ pub fn run_tui(initial_incognito: bool) -> Result<()> {
     let mut dirty = true;
     loop {
         if dirty {
+            // Drain any queued bus/work events before painting so high-frequency `MpvEvent::Frame`
+            // bursts coalesce into a single smooth frame instead of a 100+ Hz redraw storm.
+            while let Ok(ev) = bus_rx.try_recv() {
+                app.handle_app_event(ev);
+            }
+            while let Ok(res) = work_rx.try_recv() {
+                app.handle_work_result(res);
+            }
+
+            // Wrap Ratatui diff + Kitty Graphics upload in DEC Mode 2026 Synchronized Output
+            // so Kitty, Ghostty, WezTerm, Alacritty, and Foot present UI + video atomically
+            // in one VSync frame with zero flicker or tearing.
+            {
+                let mut out = io::stdout().lock();
+                let _ = io::Write::write_all(&mut out, b"\x1b[?2026h");
+            }
             terminal.draw(|frame| app.draw(frame))?;
             app.flush_kitty_video(&mut kitty_presenter);
+            {
+                let mut out = io::stdout().lock();
+                let _ = io::Write::write_all(&mut out, b"\x1b[?2026l");
+                let _ = io::Write::flush(&mut out);
+            }
             dirty = false;
         }
 

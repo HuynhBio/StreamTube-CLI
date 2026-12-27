@@ -172,6 +172,77 @@ pub fn parse_niri_focused_window_id(json: &str) -> Option<u64> {
     v.get("id").and_then(|id| id.as_u64())
 }
 
+/// Computes `(autofit, geometry)` for the right half of the monitor currently hosting the
+/// terminal window, so multi-monitor setups (including negative X/Y monitor offsets) always
+/// open the 2nd `Side Win` window on the SAME monitor as the terminal.
+pub fn side_window_geometry_for_active_monitor() -> Option<(String, String)> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::active_monitor_right_half().map(format_side_window_geometry)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return None;
+        }
+        linux_impl::X11Surface::active_monitor_right_half().map(format_side_window_geometry)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Formats a monitor work-area `PixelRect` into `(autofit, mpv_geometry)` for the right half
+/// of that monitor (preserving `+`/`-` signs for monitors positioned left/above primary).
+pub fn format_side_window_geometry(monitor_work: PixelRect) -> (String, String) {
+    let w = (monitor_work.width / 2).max(320);
+    let h = ((monitor_work.height as u64 * 92) / 100).max(240) as u32;
+    let x = monitor_work.x + (monitor_work.width.saturating_sub(w) as i32);
+    let y = monitor_work.y + ((monitor_work.height.saturating_sub(h) / 2) as i32);
+    (format!("{w}x{h}"), format!("{w}x{h}{x:+}{y:+}"))
+}
+
+/// Parses `xrandr --listmonitors` output into monitor rectangles `(x, y, width, height)`.
+pub fn parse_xrandr_monitors(output: &str) -> Vec<PixelRect> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        // Example token: `1920/527x1080/296+1920+0`
+        for token in line.split_whitespace() {
+            if let Some((wh, rest)) = token.split_once('+')
+                && let Some((w_part, h_part)) = wh.split_once('x')
+                && let Some((x_part, y_part)) = rest.split_once('+')
+            {
+                let w = w_part.split('/').next().and_then(|s| s.parse::<u32>().ok());
+                let h = h_part.split('/').next().and_then(|s| s.parse::<u32>().ok());
+                let x = x_part.parse::<i32>().ok();
+                let y = y_part.parse::<i32>().ok();
+                if let (Some(width), Some(height), Some(x), Some(y)) = (w, h, x, y)
+                    && width > 0
+                    && height > 0
+                {
+                    out.push(PixelRect { x, y, width, height });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Picks the monitor rectangle containing point `(px, py)`, falling back to the first monitor.
+pub fn pick_monitor_for_point(monitors: &[PixelRect], px: i32, py: i32) -> Option<PixelRect> {
+    monitors
+        .iter()
+        .copied()
+        .find(|m| {
+            px >= m.x
+                && px < m.x + (m.width as i32)
+                && py >= m.y
+                && py < m.y + (m.height as i32)
+        })
+        .or_else(|| monitors.first().copied())
+}
+
 /// Captures the currently focused `niri` window ID (the user's terminal) right before
 /// creating the right-side video window so keyboard focus returns to the terminal cleanly.
 pub fn capture_wayland_focused_window() -> Option<u64> {
@@ -341,7 +412,7 @@ impl EmbeddedSurface {
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
-    use super::cell_rect_to_pixels;
+    use super::{PixelRect, cell_rect_to_pixels};
     use anyhow::{Result, anyhow};
     use parking_lot::Mutex;
     use ratatui::layout::Rect;
@@ -349,7 +420,10 @@ mod windows_impl {
     use std::sync::{Arc, OnceLock};
     use std::thread::JoinHandle;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, ClientToScreen, GetStockObject, HBRUSH};
+    use windows::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, ClientToScreen, GetMonitorInfoW, GetStockObject, HBRUSH,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
     use windows::Win32::System::Console::GetConsoleWindow;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -413,6 +487,34 @@ mod windows_impl {
             }
             // SAFETY: Standard Win32 default window procedure forwarding.
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    /// Returns the work area (`rcWork`, excluding taskbar) of the monitor hosting the terminal.
+    pub(super) fn active_monitor_right_half() -> Option<PixelRect> {
+        let hwnd = find_terminal_hwnd()?;
+        // SAFETY: Read-only Win32 monitor metadata query for a valid HWND.
+        unsafe {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if hmon.0.is_null() {
+                return None;
+            }
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+                return None;
+            }
+            let r = info.rcWork;
+            let w = (r.right - r.left).max(0) as u32;
+            let h = (r.bottom - r.top).max(0) as u32;
+            (w >= 320 && h >= 240).then_some(PixelRect {
+                x: r.left,
+                y: r.top,
+                width: w,
+                height: h,
+            })
         }
     }
 
@@ -712,7 +814,10 @@ mod windows_impl {
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
-    use super::{cell_rect_to_pixels, parse_window_id};
+    use super::{
+        PixelRect, cell_rect_to_pixels, parse_window_id, parse_xrandr_monitors,
+        pick_monitor_for_point,
+    };
     use anyhow::{Context, Result, anyhow};
     use ratatui::layout::Rect;
     use x11rb::COPY_DEPTH_FROM_PARENT;
@@ -730,6 +835,37 @@ mod linux_impl {
     }
 
     impl X11Surface {
+        pub(super) fn active_monitor_right_half() -> Option<PixelRect> {
+            let out = std::process::Command::new("xrandr")
+                .arg("--listmonitors")
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let monitors = parse_xrandr_monitors(&String::from_utf8_lossy(&out.stdout));
+            if monitors.is_empty() {
+                return None;
+            }
+            let (conn, screen_num) = RustConnection::connect(None).ok()?;
+            let root = conn.setup().roots[screen_num].root;
+            let win = std::env::var("WINDOWID")
+                .ok()
+                .and_then(|s| parse_window_id(&s))
+                .or_else(|| {
+                    conn.get_input_focus()
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .map(|r| r.focus)
+                        .filter(|&w| w > 1)
+                })?;
+            let coords = conn
+                .translate_coordinates(win, root, 0, 0)
+                .ok()
+                .and_then(|c| c.reply().ok())?;
+            pick_monitor_for_point(&monitors, coords.dst_x as i32, coords.dst_y as i32)
+        }
+
         pub(super) fn has_focused_x11_window() -> bool {
             let Ok((conn, _)) = RustConnection::connect(None) else {
                 return false;
@@ -908,6 +1044,28 @@ mod tests {
             parse_niri_focused_window_id(r#"{"id": 11, "app_id": "Alacritty"}"#),
             Some(11)
         );
+    }
+
+    #[test]
+    fn computes_multi_monitor_side_window_geometry_including_negative_offsets() {
+        let xrandr = "\
+Monitors: 2
+ 0: +*DP-1 1920/527x1080/296+0+0  DP-1
+ 1: +HDMI-1 2560/597x1440/336+1920+0  HDMI-1
+";
+        let mons = parse_xrandr_monitors(xrandr);
+        assert_eq!(mons.len(), 2);
+        let m2 = pick_monitor_for_point(&mons, 2100, 200).unwrap();
+        assert_eq!(m2, PixelRect { x: 1920, y: 0, width: 2560, height: 1440 });
+        let (af, geom) = format_side_window_geometry(m2);
+        assert_eq!(af, "1280x1324");
+        assert_eq!(geom, "1280x1324+3200+58");
+
+        // Monitor positioned to the LEFT of primary (negative X coordinate).
+        let left_mon = PixelRect { x: -1920, y: 0, width: 1920, height: 1040 };
+        let (af_l, geom_l) = format_side_window_geometry(left_mon);
+        assert_eq!(af_l, "960x956");
+        assert_eq!(geom_l, "960x956-960+42");
     }
 }
 

@@ -17,7 +17,7 @@ use super::image_pool::{ImageProtocol, detect_protocol_from_env};
 use super::sextant::{BlockMode, CellGrid};
 use super::video_embed::{
     EmbedSupport, EmbeddedSurface, WAYLAND_PIP_APP_ID, capture_wayland_focused_window,
-    detect_embed_support, try_place_side_window_right,
+    detect_embed_support, side_window_geometry_for_active_monitor, try_place_side_window_right,
 };
 use crate::core::api::music_id;
 use crate::core::api::services::{self, Segment};
@@ -753,8 +753,9 @@ impl PlayerSession {
         let Some(mpv) = &self.mpv else {
             return;
         };
-        let target_w = ((cols as u32) * (cell_w.max(4) as u32)).clamp(160, 1280);
-        let target_h = ((rows as u32) * (cell_h.max(8) as u32)).clamp(90, 720);
+        let (max_w, max_h) = crate::tui::kitty_video::max_kitty_video_pixels();
+        let target_w = ((cols as u32) * (cell_w.max(4) as u32)).clamp(160, max_w);
+        let target_h = ((rows as u32) * (cell_h.max(8) as u32)).clamp(90, max_h);
         if self.last_inline_size != (cols, rows) {
             mpv.set_render_size(target_w, target_h);
             self.last_inline_size = (cols, rows);
@@ -1714,29 +1715,36 @@ impl PlayerSession {
                 )
             }
             RenderMode::PipWindow => {
-                // Opens a 2nd side-by-side companion window on the right half of the screen:
-                // - On tiling WMs (niri, Hyprland, Sway, i3, leftwm): tiles naturally right next
-                //   to the terminal (50/50 split) without floating hacks.
-                // - On desktop environments (GNOME, KDE, XFCE, Windows): opens cleanly on the
-                //   right half (`50%x90%+100%+50%`) with normal borders & OSC controls.
+                // Opens a 2nd side-by-side companion window on the right half of the SAME monitor
+                // hosting the terminal:
+                // - On Windows & Linux X11 (multi-monitor aware): queries the terminal's monitor
+                //   work area and passes exact signed pixel geometry (works even on secondary
+                //   monitors with negative X/Y coordinates).
+                // - On Wayland tiling WMs (niri, Hyprland, Sway): compositor places it natively on
+                //   the active monitor right next to the terminal (50/50 split).
                 let prev_focus = capture_wayland_focused_window();
-                let mpv_res = Mpv::new_native(
-                    &[
-                        ("vo", "gpu,wlshm,x11"),
-                        ("hwdec", hwdec),
-                        ("border", "yes"),
-                        ("ontop", "no"),
-                        ("force-window", "yes"),
-                        ("autofit", "50%x90%"),
-                        ("geometry", "50%x90%+100%+50%"),
-                        ("wayland-app-id", WAYLAND_PIP_APP_ID),
-                        ("title", &title_str),
-                        ("keep-open", "no"),
-                        ("osc", "yes"),
-                        ("ytdl", "no"),
-                    ],
-                    emit_ev,
-                );
+                let mon_geom = side_window_geometry_for_active_monitor();
+                let (autofit_val, geom_val) = match &mon_geom {
+                    Some((af, g)) => (af.as_str(), Some(g.as_str())),
+                    None => ("50%x90%", None),
+                };
+                let mut opts: Vec<(&str, &str)> = vec![
+                    ("vo", "gpu,wlshm,x11"),
+                    ("hwdec", hwdec),
+                    ("border", "yes"),
+                    ("ontop", "no"),
+                    ("force-window", "yes"),
+                    ("autofit", autofit_val),
+                    ("wayland-app-id", WAYLAND_PIP_APP_ID),
+                    ("title", &title_str),
+                    ("keep-open", "no"),
+                    ("osc", "yes"),
+                    ("ytdl", "no"),
+                ];
+                if let Some(g) = geom_val {
+                    opts.push(("geometry", g));
+                }
+                let mpv_res = Mpv::new_native(&opts, emit_ev);
                 if mpv_res.is_ok() {
                     try_place_side_window_right(&title_str, prev_focus);
                 }

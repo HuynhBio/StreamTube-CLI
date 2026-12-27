@@ -439,12 +439,10 @@ pub fn render_watch_page(
                 }
                 RenderMode::InlineTerminal => {
                     if is_kitty_inline {
-                        let sub_lines = sess.bilingual_subtitle_lines();
-                        let sub_h = if sub_lines.is_empty() || inner.height < 6 {
-                            0
-                        } else {
-                            (sub_lines.len() as u16).min(2)
-                        };
+                        // Keep a rock-stable video rect height (never jump up/down on subtitle cues!)
+                        // and avoid rendering a separate ratatui-image Kitty thumbnail inside `vid_rect`
+                        // so two Kitty image IDs never collide or leave ghost placements.
+                        let sub_h: u16 = if sess.captions_enabled && inner.height >= 8 { 2 } else { 0 };
                         let vid_rect = Rect::new(
                             inner.x,
                             inner.y,
@@ -455,12 +453,13 @@ pub fn render_watch_page(
                         sess.update_inline_frame_kitty(vid_rect.width, vid_rect.height, cw, ch);
                         embed_rect = Some(vid_rect);
                         if sess.latest_kitty_frame.is_none() {
-                            let thumb = sess
-                                .video
-                                .as_ref()
-                                .map(|v| v.thumbnail.clone())
-                                .unwrap_or_default();
-                            images.render_url(&thumb, frame, vid_rect, Style::default().bg(Color::Rgb(0, 0, 0)));
+                            let cy = vid_rect.y + vid_rect.height / 2;
+                            let msg = format!(" ◌ {}… ", t("Loading HD video"));
+                            frame.render_widget(
+                                Paragraph::new(fit_text(&msg, vid_rect.width as usize))
+                                    .style(theme.muted()),
+                                Rect::new(vid_rect.x, cy, vid_rect.width, 1),
+                            );
                         }
                         if sub_h > 0 {
                             let sub_rect = Rect::new(

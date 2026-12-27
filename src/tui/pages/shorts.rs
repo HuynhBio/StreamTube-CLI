@@ -297,12 +297,7 @@ pub fn render_shorts_page(
             }
             RenderMode::InlineTerminal => {
                 if images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty {
-                    let sub_lines = sess.bilingual_subtitle_lines();
-                    let sub_h = if sub_lines.is_empty() || inner.height < 6 {
-                        0
-                    } else {
-                        (sub_lines.len() as u16).min(2)
-                    };
+                    let sub_h: u16 = if sess.captions_enabled && inner.height >= 8 { 2 } else { 0 };
                     let vid_rect = Rect::new(
                         inner.x,
                         inner.y,
@@ -312,14 +307,12 @@ pub fn render_shorts_page(
                     let (cw, ch) = images.font_size();
                     sess.update_inline_frame_kitty(vid_rect.width, vid_rect.height, cw, ch);
                     embed_rect = Some(vid_rect);
-                    if sess.latest_kitty_frame.is_none()
-                        && let Some(cur) = state.current()
-                    {
-                        images.render_url(
-                            &cur.thumbnail,
-                            frame,
-                            vid_rect,
-                            Style::default().bg(Color::Rgb(0, 0, 0)),
+                    if sess.latest_kitty_frame.is_none() {
+                        let cy = vid_rect.y + vid_rect.height / 2;
+                        frame.render_widget(
+                            Paragraph::new(fit_text(" ◌ Loading Short… ", vid_rect.width as usize))
+                                .style(theme.muted()),
+                            Rect::new(vid_rect.x, cy, vid_rect.width, 1),
                         );
                     }
                     if sub_h > 0 {
