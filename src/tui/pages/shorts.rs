@@ -215,18 +215,23 @@ pub fn render_shorts_page(
             preload_ahead
         )
     };
-    let mut hx = header_area.x + 1;
-    let hw = (UnicodeWidthStr::width(pos_lbl.as_str()) as u16).min(header_area.width);
-    frame.render_widget(
-        Paragraph::new(pos_lbl).style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
-        Rect::new(hx, header_area.y, hw, 1),
-    );
-    hx += hw + 2;
+    let header_right = header_area.x.saturating_add(header_area.width);
+    let mut hx = header_area.x.saturating_add(1).min(header_right);
+    let max_hw = header_right.saturating_sub(hx);
+    let hw = (UnicodeWidthStr::width(pos_lbl.as_str()) as u16).min(max_hw);
+    if hw > 0 {
+        frame.render_widget(
+            Paragraph::new(fit_text(&pos_lbl, hw as usize))
+                .style(Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Rect::new(hx, header_area.y, hw, 1),
+        );
+    }
+    hx = hx.saturating_add(hw).saturating_add(2).min(header_right);
 
     if let Some(ch_ctx) = &state.channel_context {
         let ctx_lbl = format!(" 👤 {}: {} [×] ", t("Channel Shorts"), fit_text(ch_ctx, 18));
         let cw = (UnicodeWidthStr::width(ctx_lbl.as_str()) as u16)
-            .min(header_area.x + header_area.width - hx.min(header_area.x + header_area.width));
+            .min(header_right.saturating_sub(hx));
         if cw >= 8 {
             let r = Rect::new(hx, header_area.y, cw, 1);
             frame.render_widget(Paragraph::new(ctx_lbl).style(theme.chip_style(true)), r);
@@ -245,24 +250,30 @@ pub fn render_shorts_page(
     let portrait = vertical_shorts_rect(video_bounds);
     let mut embed_rect = None;
 
+    let is_hd_inline = sess.active_mode == RenderMode::InlineTerminal
+        && images.protocol().supports_inline_hd_video();
+    let mode_lbl = if is_hd_inline {
+        if images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty {
+            "Inline (Kitty HD)"
+        } else {
+            "Inline (HD)"
+        }
+    } else {
+        sess.active_mode.label()
+    };
     let ambient_col = theme.ambient_border(sess.ambient_rgb.map(|c| c.to_tuple()));
     let block = Block::default()
         .title(format!(
-            " {} [{}] ",
+            " {} [{mode_lbl}] ",
             if sess.paused { "⏸" } else { "▶" },
-            sess.active_mode.label()
         ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(ambient_col))
-        .style(
-            if sess.active_mode == RenderMode::InlineTerminal
-                && images.protocol().supports_inline_hd_video()
-            {
-                Style::default().bg(Color::Reset)
-            } else {
-                Style::default().bg(Color::Rgb(0, 0, 0))
-            },
-        );
+        .style(if is_hd_inline {
+            Style::default().bg(Color::Reset)
+        } else {
+            Style::default().bg(Color::Rgb(0, 0, 0))
+        });
     let inner = block.inner(portrait);
     frame.render_widget(block, portrait);
 
@@ -281,6 +292,14 @@ pub fn render_shorts_page(
     {
         frame.render_widget(
             Paragraph::new(fit_text(err, inner.width as usize))
+                .style(Style::default().fg(theme.error)),
+            inner,
+        );
+    } else if let Some(err) = &sess.error {
+        let msg = format!("⚠ {err}\n\nPress [↓] Next Short or [v] Switch mode");
+        frame.render_widget(
+            Paragraph::new(msg)
+                .wrap(Wrap { trim: true })
                 .style(Style::default().fg(theme.error)),
             inner,
         );

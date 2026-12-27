@@ -1591,6 +1591,7 @@ impl TuiApp {
             } => {
                 let spawn_net = self.spawn_network;
                 let mut start_play: Option<(VideoItem, bool)> = None;
+                let mut fetch_more: Option<(u64, String, bool)> = None;
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
                     && let PageState::Shorts(st) = &mut tab.page
                     && st.serial == serial
@@ -1623,6 +1624,16 @@ impl TuiApp {
                             }
                             st.continuation = next;
                             st.error = None;
+                            // `shorts_feed(None, None)` returns the seed Short first plus a
+                            // continuation token; immediately fetch the full sequence so `↓`/`j`
+                            // and 5-item RAM preload work right away.
+                            if spawn_net
+                                && st.should_fetch_more()
+                                && let Some(tok) = st.continuation.clone()
+                            {
+                                st.loading_more = true;
+                                fetch_more = Some((st.serial, tok, incog));
+                            }
                             let s = store::settings_snapshot();
                             if spawn_net {
                                 st.sync_preload(s.default_quality, s.audio_only, true);
@@ -1639,6 +1650,22 @@ impl TuiApp {
                     let sess = self.players.ensure_session_for_tab(tab_id, incog);
                     sess.is_short_mode = true;
                     sess.play_video(vid, None, None, spawn_net);
+                }
+                if let Some((sh_serial, tok, incog)) = fetch_more {
+                    let tx = self.work_tx.clone();
+                    std::thread::spawn(move || {
+                        let res = incognito::with_scope(incog, || {
+                            innertube::shorts_feed(Some(&tok), None)
+                        })
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(WorkResult::ShortsFeedLoaded {
+                            tab_id,
+                            serial: sh_serial,
+                            append: true,
+                            result: res,
+                        });
+                        events::request_redraw();
+                    });
                 }
             }
             WorkResult::OAuthCodeReady {
