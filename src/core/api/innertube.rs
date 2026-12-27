@@ -1201,10 +1201,32 @@ pub fn shorts_feed(token: Option<&str>, seed: Option<&str>) -> Result<(Vec<Video
             }
     }
     let cont = s.pointer("/continuationEndpoint/continuationCommand/token").and_then(Value::as_str).map(str::to_string);
-    let items = ids
+    let mut items: Vec<VideoItem> = ids
         .into_iter()
         .map(|id| VideoItem { thumbnail: default_thumb(&id), id, is_short: true, ..Default::default() })
         .collect();
+    // If a seeded sequence (e.g. from stale history) returned no Shorts, fall back to
+    // the seedless reel_item_watch endpoint so Shorts never stall on an empty list.
+    if items.is_empty() && token.is_none() && seed.is_some() {
+        return shorts_feed(None, None);
+    }
+    if items.is_empty()
+        && let Some(ref c) = cont
+    {
+        let s2 = call("reel/reel_watch_sequence", json!({ "sequenceParams": c }))?;
+        for e in s2.get("entries").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(id) = e.pointer("/command/reelWatchEndpoint/videoId").and_then(Value::as_str)
+                && !items.iter().any(|x| x.id == id)
+            {
+                items.push(VideoItem {
+                    thumbnail: default_thumb(id),
+                    id: id.to_string(),
+                    is_short: true,
+                    ..Default::default()
+                });
+            }
+        }
+    }
     Ok((items, cont))
 }
 

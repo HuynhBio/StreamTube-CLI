@@ -295,6 +295,11 @@ pub fn render_shorts_page(
                 .style(Style::default().fg(theme.error)),
             inner,
         );
+    } else if state.feed.is_empty() {
+        frame.render_widget(
+            Paragraph::new(" ◌ No Shorts loaded — press Ctrl+R to retry ").style(theme.muted()),
+            inner,
+        );
     } else if let Some(err) = &sess.error {
         let msg = format!("⚠ {err}\n\nPress [↓] Next Short or [v] Switch mode");
         frame.render_widget(

@@ -1602,6 +1602,11 @@ impl TuiApp {
                 let spawn_net = self.spawn_network;
                 let mut start_play: Option<(VideoItem, bool)> = None;
                 let mut fetch_more: Option<(u64, String, bool)> = None;
+                let cur_eof_count = self
+                    .players
+                    .session_for_tab(tab_id)
+                    .map(|s| s.eof_count)
+                    .unwrap_or(0);
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
                     && let PageState::Shorts(st) = &mut tab.page
                     && st.serial == serial
@@ -1626,14 +1631,25 @@ impl TuiApp {
                                 );
                             }
                             if append {
+                                let was_empty = st.feed.is_empty();
                                 st.append_unique(items);
+                                if was_empty {
+                                    st.index = 0;
+                                    st.last_eof_count = cur_eof_count;
+                                    start_play = st.current().cloned().map(|v| (v, incog));
+                                }
                             } else {
                                 st.feed = items;
                                 st.index = 0;
+                                st.last_eof_count = cur_eof_count;
                                 start_play = st.current().cloned().map(|v| (v, incog));
                             }
                             st.continuation = next;
-                            st.error = None;
+                            if st.feed.is_empty() && st.continuation.is_none() {
+                                st.error = Some("No Shorts returned — press Ctrl+R to retry".into());
+                            } else {
+                                st.error = None;
+                            }
                             // `shorts_feed(None, None)` returns the seed Short first plus a
                             // continuation token; immediately fetch the full sequence so `↓`/`j`
                             // and 5-item RAM preload work right away.

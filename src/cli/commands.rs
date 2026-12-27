@@ -802,7 +802,17 @@ fn cmd_shorts(args: ShortsArgs, out: OutputConfig) -> Result<()> {
             .map(resolve_video_id)
             .transpose()?
             .map(|(id, _, _)| id);
-        let (vids, _) = innertube::shorts_feed(None, seed.as_deref())?;
+        let (mut vids, cont) = innertube::shorts_feed(None, seed.as_deref())?;
+        if vids.len() < args.limit
+            && let Some(tok) = cont
+            && let Ok((more, _)) = innertube::shorts_feed(Some(&tok), None)
+        {
+            for item in more {
+                if !vids.iter().any(|v| v.id == item.id) {
+                    vids.push(item);
+                }
+            }
+        }
         vids
     };
 
