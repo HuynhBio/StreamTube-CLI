@@ -58,6 +58,11 @@ pub fn detect_embed_support() -> EmbedSupport {
     {
         if windows_impl::find_terminal_hwnd().is_some() {
             EmbedSupport::WindowsHwnd
+        } else if windows_impl::find_host_window_for_monitor().is_some() {
+            // Running inside an IDE integrated terminal panel (e.g. VS Code / Antigravity):
+            // Mode B (`Side Win`) still works cleanly on the host monitor, while Mode A
+            // `--wid` is disabled so it never overlays the IDE editor area.
+            EmbedSupport::WaylandPipOnly
         } else {
             EmbedSupport::TerminalOnly
         }
@@ -72,7 +77,7 @@ pub fn detect_embed_support() -> EmbedSupport {
                 .ok()
                 .and_then(|s| parse_window_id(&s))
                 .is_some();
-            if has_x11_wid || linux_impl::X11Surface::has_focused_x11_window() {
+            if has_x11_wid || linux_impl::X11Surface::has_terminal_x11_window() {
                 return EmbedSupport::LinuxX11WindowId;
             }
         }
@@ -191,7 +196,85 @@ pub fn capture_host_terminal_handle() {
     #[cfg(target_os = "windows")]
     {
         let _ = windows_impl::find_terminal_hwnd();
+        let _ = windows_impl::find_host_window_for_monitor();
     }
+    #[cfg(target_os = "linux")]
+    {
+        linux_impl::X11Surface::capture_host_window();
+    }
+}
+
+/// Walks a `pid -> (parent_pid, exe_name)` table upward from `start_pid`, returning closest
+/// ancestors first and stopping before OS desktop/session shells (such as `explorer.exe`).
+pub(crate) fn walk_ancestor_pids(
+    start_pid: u32,
+    table: &std::collections::HashMap<u32, (u32, String)>,
+) -> Vec<(u32, String)> {
+    let mut chain = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut cur = start_pid;
+    visited.insert(cur);
+    for _ in 0..16 {
+        let Some((ppid, _)) = table.get(&cur) else {
+            break;
+        };
+        if *ppid == 0 || !visited.insert(*ppid) {
+            break;
+        }
+        let exe = table
+            .get(ppid)
+            .map(|(_, name)| name.to_ascii_lowercase())
+            .unwrap_or_default();
+        if is_system_shell_exe(&exe) {
+            break;
+        }
+        chain.push((*ppid, exe));
+        cur = *ppid;
+    }
+    chain
+}
+
+pub(crate) fn is_system_shell_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "explorer.exe"
+            | "services.exe"
+            | "svchost.exe"
+            | "winlogon.exe"
+            | "wininit.exe"
+            | "csrss.exe"
+            | "smss.exe"
+            | "sihost.exe"
+            | "dwm.exe"
+            | "lsass.exe"
+            | "systemd"
+            | "init"
+    )
+}
+
+/// Returns `true` when `exe_lower` is an IDE/editor hosting a sub-panel integrated terminal
+/// (whose outer window client area is the entire IDE, not the terminal grid).
+pub(crate) fn is_ide_host_exe(exe_lower: &str) -> bool {
+    matches!(
+        exe_lower,
+        "code.exe"
+            | "code - insiders.exe"
+            | "cursor.exe"
+            | "antigravity.exe"
+            | "windsurf.exe"
+            | "zed.exe"
+            | "idea64.exe"
+            | "clion64.exe"
+            | "rustrover64.exe"
+            | "pycharm64.exe"
+            | "webstorm64.exe"
+            | "goland64.exe"
+            | "rider64.exe"
+            | "devenv.exe"
+            | "code"
+            | "cursor"
+            | "antigravity"
+    )
 }
 
 /// Computes the active monitor target for Mode B (`Side Win`) so multi-monitor setups
@@ -515,39 +598,46 @@ impl EmbeddedSurface {
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
-    use super::{PixelRect, cell_rect_to_pixels};
+    use super::{PixelRect, cell_rect_to_pixels, is_ide_host_exe, walk_ancestor_pids};
     use anyhow::{Result, anyhow};
     use parking_lot::Mutex;
     use ratatui::layout::Rect;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, OnceLock};
     use std::thread::JoinHandle;
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BLACK_BRUSH, ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, GetStockObject, HBRUSH,
         HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
     use windows::Win32::System::Console::GetConsoleWindow;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-        DispatchMessageW, EnumChildWindows, EnumWindows, GA_ROOT, GetAncestor, GetClassNameW,
-        GetClientRect, GetForegroundWindow, GetMessageW, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow, IsWindowVisible, KillTimer, MSG,
-        PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-        SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-        TranslateMessage, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST,
-        WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        DispatchMessageW, EnumChildWindows, EnumWindows, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
+        GW_OWNER, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetMessageW,
+        GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        HWND_TOP, IsIconic, IsWindow, IsWindowVisible, KillTimer, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+        WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_TIMER, WNDCLASSEXW,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{BOOL, PCWSTR};
 
     static CLASS_ATOM: OnceLock<u16> = OnceLock::new();
-    /// Cached host terminal `HWND` captured early at startup so switching Mode B -> Mode A
-    /// never accidentally latches onto our own `mpv` window.
+    /// Cached standalone terminal `HWND` for Mode A (`EmbeddedWid`) — guaranteed to belong to
+    /// our actual ancestor terminal process (never a random foreground app or our own `mpv`).
     static HOST_TERMINAL_HWND: AtomicIsize = AtomicIsize::new(0);
+    /// Cached host window `HWND` (may be an IDE window) used to pick the right monitor for Mode B.
+    static HOST_MONITOR_HWND: AtomicIsize = AtomicIsize::new(0);
 
     const WM_STUBE_SYNC: u32 = WM_APP + 1;
     const WM_STUBE_DESTROY: u32 = WM_APP + 2;
@@ -636,7 +726,7 @@ mod windows_impl {
 
     /// Returns `(mpv_screen_index, rcWork)` for the monitor currently hosting the terminal.
     pub(super) fn active_monitor_target() -> Option<(Option<usize>, PixelRect)> {
-        let hwnd = find_terminal_hwnd()?;
+        let hwnd = find_terminal_hwnd().or_else(find_host_window_for_monitor)?;
         // SAFETY: Read-only Win32 monitor metadata query for a valid HWND.
         unsafe {
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -679,11 +769,254 @@ mod windows_impl {
         }
     }
 
-    /// Finds the host terminal window (Alacritty, Windows Terminal, WezTerm, or ConHost).
-    /// Caches the validated HWND and rejects windows belonging to our own process so switching
-    /// from Mode B (`Side Win`) to Mode A (`EmbeddedWid`) never picks our own `mpv` window.
+    fn snapshot_process_table() -> HashMap<u32, (u32, String)> {
+        let mut table = HashMap::new();
+        // SAFETY: Read-only Win32 process snapshot properly closed via `CloseHandle`.
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return table;
+            };
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    let nul = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+                    table.insert(entry.th32ProcessID, (entry.th32ParentProcessID, name));
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        table
+    }
+
+    fn window_class_name(hwnd: HWND) -> String {
+        // SAFETY: Read-only Win32 class query into fixed stack buffer.
+        unsafe {
+            let mut buf = [0u16; 96];
+            let len = GetClassNameW(hwnd, &mut buf) as usize;
+            String::from_utf16_lossy(&buf[..len])
+        }
+    }
+
+    fn is_viable_top_window(hwnd: HWND) -> bool {
+        // SAFETY: Read-only Win32 window style/geometry checks.
+        unsafe {
+            if hwnd.0.is_null()
+                || !IsWindow(Some(hwnd)).as_bool()
+                || !IsWindowVisible(hwnd).as_bool()
+                || is_own_process_window(hwnd)
+            {
+                return false;
+            }
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+                return false;
+            }
+            let cls = window_class_name(hwnd);
+            if cls == CLASS_NAME_STR
+                || cls == "IME"
+                || cls == "MSCTFIME UI"
+                || cls == "Default IME"
+                || cls == "PseudoConsoleWindow"
+                || cls.starts_with("GDI+ Hook")
+            {
+                return false;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err() {
+                return false;
+            }
+            (r.right - r.left) >= 160 && (r.bottom - r.top) >= 100
+        }
+    }
+
+    struct PidWindowCollect {
+        target_pid: Option<u32>,
+        required_class: Option<&'static str>,
+        windows: Vec<HWND>,
+    }
+
+    unsafe extern "system" fn collect_matching_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to stack-local `PidWindowCollect` during `EnumWindows`.
+        let st = unsafe { &mut *(lparam.0 as *mut PidWindowCollect) };
+        if !is_viable_top_window(hwnd) {
+            return BOOL(1);
+        }
+        if let Some(want_pid) = st.target_pid {
+            let mut pid = 0u32;
+            // SAFETY: Read-only PID lookup.
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pid != want_pid {
+                return BOOL(1);
+            }
+        }
+        if let Some(want_cls) = st.required_class
+            && window_class_name(hwnd) != want_cls
+        {
+            return BOOL(1);
+        }
+        st.windows.push(hwnd);
+        BOOL(1)
+    }
+
+    fn collect_windows(target_pid: Option<u32>, required_class: Option<&'static str>) -> Vec<HWND> {
+        let mut st = PidWindowCollect {
+            target_pid,
+            required_class,
+            windows: Vec::new(),
+        };
+        // SAFETY: Enumerates top-level windows in Z-order (topmost first).
+        unsafe {
+            let _ = EnumWindows(
+                Some(collect_matching_windows_proc),
+                LPARAM(&mut st as *mut PidWindowCollect as isize),
+            );
+        }
+        st.windows
+    }
+
+    /// Picks the best window from `candidates` (which ALREADY belong strictly to the host
+    /// terminal process/class): prefers the foreground window if it is among `candidates`,
+    /// otherwise the topmost Z-order candidate (never an unrelated app like Chrome/Explorer).
+    fn pick_best_candidate(candidates: &[HWND]) -> Option<HWND> {
+        if candidates.is_empty() {
+            return None;
+        }
+        // SAFETY: Read-only foreground handle check.
+        let fg_root = unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                HWND::default()
+            } else {
+                let r = GetAncestor(fg, GA_ROOT);
+                if r.0.is_null() { fg } else { r }
+            }
+        };
+        if !fg_root.0.is_null() && candidates.contains(&fg_root) {
+            return Some(fg_root);
+        }
+        candidates.first().copied()
+    }
+
+    fn resolve_host_window(allow_ide: bool) -> Option<HWND> {
+        // SAFETY: Read-only Win32 console/process/window hierarchy inspection.
+        unsafe {
+            let table = snapshot_process_table();
+            let is_allowed_hwnd = |hwnd: HWND| -> bool {
+                if allow_ide {
+                    return true;
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                table
+                    .get(&pid)
+                    .is_none_or(|(_, exe)| !is_ide_host_exe(&exe.to_ascii_lowercase()))
+            };
+
+            // 1. Classic ConHost visible console window or Windows 11 ConPTY owner window.
+            let con = GetConsoleWindow();
+            if !con.0.is_null() && IsWindow(Some(con)).as_bool() && !is_own_process_window(con) {
+                if IsWindowVisible(con).as_bool() && is_viable_top_window(con) && is_allowed_hwnd(con) {
+                    let root = GetAncestor(con, GA_ROOT);
+                    return Some(if root.0.is_null() { con } else { root });
+                }
+                // On Windows 11 ConPTY, the hidden PseudoConsoleWindow's owner points directly
+                // to the exact Windows Terminal window hosting this tab (even with multiple WT windows).
+                for candidate in [
+                    GetWindow(con, GW_OWNER).ok(),
+                    Some(GetAncestor(con, GA_ROOTOWNER)),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if candidate != con
+                        && is_viable_top_window(candidate)
+                        && is_allowed_hwnd(candidate)
+                    {
+                        let root = GetAncestor(candidate, GA_ROOT);
+                        return Some(if root.0.is_null() { candidate } else { root });
+                    }
+                }
+            }
+
+            // 2. Deterministic ancestor process-tree walk from GetCurrentProcessId() upward.
+            //    This finds the exact terminal process (`WindowsTerminal.exe`, `alacritty.exe`,
+            //    `wezterm-gui.exe`, `mintty.exe`, `tabby.exe`, etc.) even if another window has focus!
+            let ancestors = walk_ancestor_pids(GetCurrentProcessId(), &table);
+            for (pid, exe) in &ancestors {
+                if !allow_ide && is_ide_host_exe(exe) {
+                    // Stop walking upward past an IDE integrated terminal: we must not attach
+                    // Mode A `--wid` to the IDE's outer editor frame.
+                    return None;
+                }
+                let req_cls = if exe == "windowsterminal.exe" {
+                    Some("CASCADIA_HOSTING_WINDOW_CLASS")
+                } else {
+                    None
+                };
+                let mut wins = collect_windows(Some(*pid), req_cls);
+                if wins.is_empty() && req_cls.is_some() {
+                    wins = collect_windows(Some(*pid), None);
+                }
+                if let Some(best) = pick_best_candidate(&wins) {
+                    return Some(best);
+                }
+            }
+
+            // 3. Windows Terminal DefTerm handoff (`WT_SESSION` set even when launched via Explorer,
+            //    so `WindowsTerminal.exe` isn't a direct parent PID): match ONLY WT host windows.
+            if std::env::var_os("WT_SESSION").is_some() {
+                let wt_wins = collect_windows(None, Some("CASCADIA_HOSTING_WINDOW_CLASS"));
+                if let Some(best) = pick_best_candidate(&wt_wins) {
+                    return Some(best);
+                }
+            }
+
+            // 4. Env-hinted standalone terminals (`wezterm-gui.exe` / `alacritty.exe`) if launched
+            //    through a detached/muxed parent process.
+            let hinted_exe = if std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+                || std::env::var_os("WEZTERM_PANE").is_some()
+            {
+                Some("wezterm-gui.exe")
+            } else if std::env::var_os("ALACRITTY_WINDOW_ID").is_some()
+                || std::env::var_os("ALACRITTY_SOCKET").is_some()
+                || std::env::var_os("ALACRITTY_LOG").is_some()
+            {
+                Some("alacritty.exe")
+            } else {
+                None
+            };
+            if let Some(target_exe) = hinted_exe {
+                let mut matching = Vec::new();
+                for (&pid, (_, name)) in &table {
+                    if name.eq_ignore_ascii_case(target_exe) {
+                        matching.extend(collect_windows(Some(pid), None));
+                    }
+                }
+                if let Some(best) = pick_best_candidate(&matching) {
+                    return Some(best);
+                }
+            }
+
+            None
+        }
+    }
+
+    /// Finds the exact standalone host terminal window (`WindowsTerminal`, `Alacritty`, `WezTerm`,
+    /// `ConHost`, `Mintty`, etc.) via process-tree ancestry & console ownership.
+    /// NEVER blindly attaches to an unrelated foreground window (Chrome, Explorer, Antigravity).
     pub(super) fn find_terminal_hwnd() -> Option<HWND> {
-        // SAFETY: Querying console/foreground window handles is read-only Win32 metadata.
+        // SAFETY: Re-validating cached HWND is read-only Win32 metadata.
         unsafe {
             let cached_raw = HOST_TERMINAL_HWND.load(Ordering::Relaxed);
             if cached_raw != 0 {
@@ -692,40 +1025,28 @@ mod windows_impl {
                     return Some(cached);
                 }
             }
-
-            // 1. Prefer a visible console window first (exact match for ConHost / classic terminals).
-            let con = GetConsoleWindow();
-            if !con.0.is_null()
-                && IsWindow(Some(con)).as_bool()
-                && IsWindowVisible(con).as_bool()
-                && !is_own_process_window(con)
-            {
-                let root = GetAncestor(con, GA_ROOT);
-                let chosen = if !root.0.is_null() { root } else { con };
-                HOST_TERMINAL_HWND.store(chosen.0 as isize, Ordering::Relaxed);
-                return Some(chosen);
-            }
-
-            // 2. For ConPTY terminals (Windows Terminal, Alacritty, WezTerm) where GetConsoleWindow()
-            //    is hidden or null, use the active visible top-level foreground window (not our own PID).
-            let fg = GetForegroundWindow();
-            if !fg.0.is_null()
-                && IsWindow(Some(fg)).as_bool()
-                && IsWindowVisible(fg).as_bool()
-                && !is_own_process_window(fg)
-            {
-                let root = GetAncestor(fg, GA_ROOT);
-                let chosen = if !root.0.is_null() { root } else { fg };
-                HOST_TERMINAL_HWND.store(chosen.0 as isize, Ordering::Relaxed);
-                return Some(chosen);
-            }
-
-            // 3. Last-resort fallback to the console HWND if it exists.
-            if !con.0.is_null() && IsWindow(Some(con)).as_bool() {
-                return Some(con);
-            }
-            None
         }
+        let chosen = resolve_host_window(false)?;
+        HOST_TERMINAL_HWND.store(chosen.0 as isize, Ordering::Relaxed);
+        Some(chosen)
+    }
+
+    /// Finds the host window (including IDE windows) solely for choosing the active monitor
+    /// for Mode B (`Side Win`).
+    pub(super) fn find_host_window_for_monitor() -> Option<HWND> {
+        // SAFETY: Re-validating cached HWND is read-only Win32 metadata.
+        unsafe {
+            let cached_raw = HOST_MONITOR_HWND.load(Ordering::Relaxed);
+            if cached_raw != 0 {
+                let cached = HWND(cached_raw as *mut std::ffi::c_void);
+                if IsWindow(Some(cached)).as_bool() && !is_own_process_window(cached) {
+                    return Some(cached);
+                }
+            }
+        }
+        let chosen = resolve_host_window(true)?;
+        HOST_MONITOR_HWND.store(chosen.0 as isize, Ordering::Relaxed);
+        Some(chosen)
     }
 
     struct SideWinSearch {
@@ -807,7 +1128,10 @@ mod windows_impl {
         exclude_hwnds: Vec<isize>,
     ) {
         let title_prefix = window_title.chars().take(48).collect::<String>();
-        let term_raw = find_terminal_hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        let term_raw = find_terminal_hwnd()
+            .or_else(find_host_window_for_monitor)
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
         let _ = std::thread::Builder::new()
             .name("win-side-win".into())
             .spawn(move || {
@@ -1241,12 +1565,17 @@ mod linux_impl {
     };
     use anyhow::{Context, Result, anyhow};
     use ratatui::layout::Rect;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use x11rb::COPY_DEPTH_FROM_PARENT;
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{
-        ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask, Window, WindowClass,
+        AtomEnum, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask, Window,
+        WindowClass,
     };
     use x11rb::rust_connection::RustConnection;
+
+    /// Cached X11 terminal window ID captured at startup so Mode B -> Mode A never latches onto mpv.
+    static HOST_X11_WINDOW: AtomicU32 = AtomicU32::new(0);
 
     pub(super) struct X11Surface {
         conn: RustConnection,
@@ -1255,7 +1584,138 @@ mod linux_impl {
         last_geom: (i32, i32, u32, u32),
     }
 
+    fn linux_ancestor_pids() -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut cur = std::process::id();
+        for _ in 0..16 {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{cur}/stat")) else {
+                break;
+            };
+            // Fields after `(<comm>)`: state, ppid, ...
+            let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+                break;
+            };
+            let Some(ppid) = after_comm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                break;
+            };
+            if ppid <= 1 || out.contains(&ppid) {
+                break;
+            }
+            out.push(ppid);
+            cur = ppid;
+        }
+        out
+    }
+
+    fn find_x11_window_by_ancestor_pid(conn: &RustConnection, root: Window) -> Option<Window> {
+        let ancestors = linux_ancestor_pids();
+        if ancestors.is_empty() {
+            return None;
+        }
+        let client_list_atom = conn
+            .intern_atom(false, b"_NET_CLIENT_LIST")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        let wm_pid_atom = conn
+            .intern_atom(false, b"_NET_WM_PID")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
+        let clients = conn
+            .get_property(false, root, client_list_atom, AtomEnum::WINDOW, 0, 1024)
+            .ok()?
+            .reply()
+            .ok()?;
+        let wins: Vec<Window> = clients.value32()?.collect();
+        // Match closest ancestor PID first.
+        for anc_pid in ancestors {
+            for &win in &wins {
+                let pid = conn
+                    .get_property(false, win, wm_pid_atom, AtomEnum::CARDINAL, 0, 1)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .and_then(|r| r.value32()?.next());
+                if pid == Some(anc_pid) {
+                    return Some(win);
+                }
+            }
+        }
+        None
+    }
+
+    /// Walks up from tiny 1x1 GTK/Qt focus-proxy windows to a real sized window.
+    fn resolve_sized_window(conn: &RustConnection, root: Window, mut win: Window) -> Option<Window> {
+        for _ in 0..8 {
+            if win <= 1 || win == root {
+                return None;
+            }
+            if let Some(g) = conn.get_geometry(win).ok().and_then(|c| c.reply().ok())
+                && g.width >= 64
+                && g.height >= 64
+            {
+                return Some(win);
+            }
+            let parent = conn
+                .query_tree(win)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|t| t.parent)?;
+            if parent == root || parent == win {
+                return None;
+            }
+            win = parent;
+        }
+        None
+    }
+
+    fn find_x11_terminal_window(conn: &RustConnection, root: Window) -> Option<Window> {
+        if let Some(wid) = std::env::var("WINDOWID")
+            .ok()
+            .and_then(|s| parse_window_id(&s))
+            && conn.get_geometry(wid).ok().and_then(|c| c.reply().ok()).is_some()
+        {
+            HOST_X11_WINDOW.store(wid, Ordering::Relaxed);
+            return Some(wid);
+        }
+        let cached = HOST_X11_WINDOW.load(Ordering::Relaxed);
+        if cached > 1
+            && conn
+                .get_geometry(cached)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some()
+        {
+            return Some(cached);
+        }
+        if let Some(by_pid) = find_x11_window_by_ancestor_pid(conn, root) {
+            HOST_X11_WINDOW.store(by_pid, Ordering::Relaxed);
+            return Some(by_pid);
+        }
+        let focused = conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.focus)
+            .and_then(|w| resolve_sized_window(conn, root, w))?;
+        HOST_X11_WINDOW.store(focused, Ordering::Relaxed);
+        Some(focused)
+    }
+
     impl X11Surface {
+        pub(super) fn capture_host_window() {
+            if let Ok((conn, screen_num)) = RustConnection::connect(None) {
+                let root = conn.setup().roots[screen_num].root;
+                let _ = find_x11_terminal_window(&conn, root);
+            }
+        }
+
         pub(super) fn active_monitor_target() -> Option<(usize, PixelRect)> {
             let out = std::process::Command::new("xrandr")
                 .arg("--listmonitors")
@@ -1270,16 +1730,7 @@ mod linux_impl {
             }
             let (conn, screen_num) = RustConnection::connect(None).ok()?;
             let root = conn.setup().roots[screen_num].root;
-            let win = std::env::var("WINDOWID")
-                .ok()
-                .and_then(|s| parse_window_id(&s))
-                .or_else(|| {
-                    conn.get_input_focus()
-                        .ok()
-                        .and_then(|c| c.reply().ok())
-                        .map(|r| r.focus)
-                        .filter(|&w| w > 1)
-                })?;
+            let win = find_x11_terminal_window(&conn, root)?;
             let (cx, cy) = conn
                 .get_geometry(win)
                 .ok()
@@ -1293,28 +1744,18 @@ mod linux_impl {
             pick_monitor_for_point(&monitors, coords.dst_x as i32, coords.dst_y as i32)
         }
 
-        pub(super) fn has_focused_x11_window() -> bool {
-            let Ok((conn, _)) = RustConnection::connect(None) else {
+        pub(super) fn has_terminal_x11_window() -> bool {
+            let Ok((conn, screen_num)) = RustConnection::connect(None) else {
                 return false;
             };
-            conn.get_input_focus()
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .is_some_and(|r| r.focus > 1)
+            let root = conn.setup().roots[screen_num].root;
+            find_x11_terminal_window(&conn, root).is_some()
         }
 
         pub(super) fn create() -> Result<Self> {
             let (conn, screen_num) = RustConnection::connect(None).context("connect X11")?;
-            let parent = std::env::var("WINDOWID")
-                .ok()
-                .and_then(|s| parse_window_id(&s))
-                .or_else(|| {
-                    conn.get_input_focus()
-                        .ok()
-                        .and_then(|c| c.reply().ok())
-                        .map(|r| r.focus)
-                        .filter(|&w| w > 1)
-                })
+            let root = conn.setup().roots[screen_num].root;
+            let parent = find_x11_terminal_window(&conn, root)
                 .ok_or_else(|| anyhow!("no X11 terminal window ID found"))?;
             let screen = &conn.setup().roots[screen_num];
             let child = conn.generate_id()?;
@@ -1512,6 +1953,31 @@ Monitors: 3
         assert_eq!(t3.autofit, "960x993");
         assert_eq!(t3.geometry, "960x993-0+50%");
         assert_eq!(t3.rect, PixelRect { x: -960, y: 43, width: 960, height: 993 });
+    }
+
+    #[test]
+    fn walks_ancestor_process_chain_stopping_before_system_shell_and_detects_ides() {
+        let mut table = std::collections::HashMap::new();
+        table.insert(100, (1, "explorer.exe".into()));
+        table.insert(200, (100, "WindowsTerminal.exe".into()));
+        table.insert(300, (200, "OpenConsole.exe".into()));
+        table.insert(400, (300, "pwsh.exe".into()));
+        table.insert(500, (400, "stube.exe".into()));
+
+        let chain = walk_ancestor_pids(500, &table);
+        assert_eq!(
+            chain,
+            vec![
+                (400, "pwsh.exe".to_string()),
+                (300, "openconsole.exe".to_string()),
+                (200, "windowsterminal.exe".to_string()),
+            ]
+        );
+        assert!(is_ide_host_exe("code.exe"));
+        assert!(is_ide_host_exe("antigravity.exe"));
+        assert!(!is_ide_host_exe("windowsterminal.exe"));
+        assert!(!is_ide_host_exe("alacritty.exe"));
+        assert!(!is_ide_host_exe("wezterm-gui.exe"));
     }
 }
 
