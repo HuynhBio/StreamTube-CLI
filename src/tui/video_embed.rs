@@ -325,27 +325,41 @@ pub fn capture_wayland_focused_window() -> Option<u64> {
     None
 }
 
+/// Snapshots any currently visible own-process Mode B `mpv` window handles before creating
+/// a new Mode B instance, so rapid `[v]` mode switches never match a dying previous window.
+pub fn snapshot_existing_side_windows() -> Vec<isize> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_impl::list_own_mpv_windows()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Places the 2nd side-by-side video window cleanly on the right half of the active monitor
 /// and returns keyboard focus to the host terminal:
-/// - **Windows**: Locates our process's `mpv` window, snaps it via `SetWindowPos` to exact
-///   virtual-desktop coordinates (works across all multi-monitor arrangements & negative offsets),
-///   and restores focus to the host terminal `HWND`.
+/// - **Windows**: Waits for the newly created own-process `mpv` window (ignoring any dying
+///   windows in `exclude_hwnds`), corrects its monitor via `SetWindowPos` if it landed on the
+///   wrong display, and restores keyboard focus to the host terminal `HWND`.
 /// - **Linux `niri`**: Sets the tiled companion column width to `50%` and focuses the terminal.
 pub fn try_place_side_window_right(
     window_title: &str,
     restore_focus_id: Option<u64>,
     target: Option<SideWindowTarget>,
+    exclude_hwnds: Vec<isize>,
 ) {
     #[cfg(target_os = "windows")]
     {
         let _ = restore_focus_id;
         if let Some(target) = target {
-            windows_impl::place_side_window_on_monitor(window_title, target.rect);
+            windows_impl::place_side_window_on_monitor(window_title, target.rect, exclude_hwnds);
         }
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = target;
+        let _ = (target, exclude_hwnds);
         if std::env::var_os("NIRI_SOCKET").is_some() {
             let title = window_title.to_string();
             let _ = std::thread::Builder::new()
@@ -389,7 +403,7 @@ pub fn try_place_side_window_right(
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = (window_title, restore_focus_id, target);
+        let _ = (window_title, restore_focus_id, target, exclude_hwnds);
     }
 }
 
@@ -407,29 +421,40 @@ pub struct EmbeddedSurface {
 impl EmbeddedSurface {
     /// Creates a native borderless video surface attached to the host terminal window.
     pub fn create() -> Result<Self> {
+        Self::create_with_initial(None)
+    }
+
+    /// Creates a native borderless video surface pre-positioned on the active terminal monitor
+    /// and (when `initial` is provided) aligned to the exact cell viewport before `libmpv`
+    /// initializes D3D11/OpenGL.
+    pub fn create_with_initial(initial: Option<(Rect, u16, u16)>) -> Result<Self> {
         #[cfg(target_os = "windows")]
         {
-            let inner = windows_impl::WinSurface::create()?;
+            let inner = windows_impl::WinSurface::create(initial)?;
             Ok(Self {
                 inner,
-                last_cell: None,
-                visible: false,
+                last_cell: initial,
+                visible: initial.is_some(),
             })
         }
 
         #[cfg(target_os = "linux")]
         {
-            let inner = linux_impl::X11Surface::create()?;
+            let mut inner = linux_impl::X11Surface::create()?;
+            if let Some((cell, cols, rows)) = initial {
+                inner.sync(cell, cols, rows, true);
+            }
             Ok(Self {
                 inner,
-                last_cell: None,
-                visible: false,
+                last_cell: initial,
+                visible: initial.is_some(),
             })
         }
 
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
-            bail!("native wid embedding is only supported on Windows and Linux X11")
+            let _ = initial;
+            anyhow::bail!("native wid embedding is only supported on Windows and Linux X11")
         }
     }
 
@@ -706,7 +731,38 @@ mod windows_impl {
     struct SideWinSearch {
         pid: u32,
         title_prefix: String,
+        exclude: Vec<isize>,
         found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn collect_own_mpv_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to stack-local `(u32, Vec<isize>)` during `EnumWindows`.
+        let st = unsafe { &mut *(lparam.0 as *mut (u32, Vec<isize>)) };
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == st.0 {
+                let mut cls_buf = [0u16; 64];
+                let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+                let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+                if cls != CLASS_NAME_STR {
+                    st.1.push(hwnd.0 as isize);
+                }
+            }
+            BOOL(1)
+        }
+    }
+
+    pub(super) fn list_own_mpv_windows() -> Vec<isize> {
+        // SAFETY: Read-only Win32 enumeration of our own process's top-level windows.
+        unsafe {
+            let mut state = (GetCurrentProcessId(), Vec::<isize>::new());
+            let _ = EnumWindows(
+                Some(collect_own_mpv_windows_proc),
+                LPARAM(&mut state as *mut (u32, Vec<isize>) as isize),
+            );
+            state.1
+        }
     }
 
     unsafe extern "system" fn find_own_mpv_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -714,6 +770,9 @@ mod windows_impl {
         let st = unsafe { &mut *(lparam.0 as *mut SideWinSearch) };
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            if st.exclude.contains(&(hwnd.0 as isize)) {
                 return BOOL(1);
             }
             let mut pid = 0u32;
@@ -738,10 +797,15 @@ mod windows_impl {
         }
     }
 
-    /// Snaps our newly created Mode B `mpv` window onto the exact virtual-desktop right half
-    /// of the active monitor (works for positive and negative monitor coordinates & mixed DPI)
-    /// and returns keyboard focus to the host terminal.
-    pub(super) fn place_side_window_on_monitor(window_title: &str, target: PixelRect) {
+    /// Ensures our newly created Mode B `mpv` window sits on the same monitor as the terminal
+    /// (correcting with `SetWindowPos` only if `mpv` landed on a different display, avoiding
+    /// fighting `mpv`'s own `--screen` + `--geometry` DWM frame sizing) and returns focus to
+    /// the host terminal so TUI keyboard shortcuts stay active immediately.
+    pub(super) fn place_side_window_on_monitor(
+        window_title: &str,
+        target: PixelRect,
+        exclude_hwnds: Vec<isize>,
+    ) {
         let title_prefix = window_title.chars().take(48).collect::<String>();
         let term_raw = find_terminal_hwnd().map(|h| h.0 as isize).unwrap_or(0);
         let _ = std::thread::Builder::new()
@@ -749,14 +813,15 @@ mod windows_impl {
             .spawn(move || {
                 // SAFETY: `GetCurrentProcessId` is thread-safe.
                 let pid = unsafe { GetCurrentProcessId() };
-                for _ in 0..40 {
+                for _ in 0..45 {
                     std::thread::sleep(std::time::Duration::from_millis(80));
                     let mut search = SideWinSearch {
                         pid,
                         title_prefix: title_prefix.clone(),
+                        exclude: exclude_hwnds.clone(),
                         found: None,
                     };
-                    // SAFETY: Enumerates top-level windows to locate our own process's mpv window.
+                    // SAFETY: Enumerates top-level windows to locate our newly created mpv window.
                     unsafe {
                         let _ = EnumWindows(
                             Some(find_own_mpv_window_proc),
@@ -764,23 +829,27 @@ mod windows_impl {
                         );
                     }
                     if let Some(mpv_hwnd) = search.found {
-                        // SAFETY: Moves our own process's mpv window into exact virtual-desktop bounds
-                        // without stealing focus from the terminal.
+                        // SAFETY: Checks monitor affinity of our own process's mpv window and
+                        // gently restores focus back to the host terminal.
                         unsafe {
-                            let _ = SetWindowPos(
-                                mpv_hwnd,
-                                Some(HWND_TOP),
-                                target.x,
-                                target.y,
-                                (target.width as i32).max(320),
-                                (target.height as i32).max(240),
-                                SWP_NOACTIVATE,
-                            );
-                            if term_raw != 0 {
-                                let term_hwnd = HWND(term_raw as *mut std::ffi::c_void);
-                                if IsWindow(Some(term_hwnd)).as_bool() {
-                                    let _ = SetForegroundWindow(term_hwnd);
-                                }
+                            let term_hwnd = HWND(term_raw as *mut std::ffi::c_void);
+                            let same_monitor = term_raw != 0
+                                && IsWindow(Some(term_hwnd)).as_bool()
+                                && MonitorFromWindow(mpv_hwnd, MONITOR_DEFAULTTONEAREST)
+                                    == MonitorFromWindow(term_hwnd, MONITOR_DEFAULTTONEAREST);
+                            if !same_monitor {
+                                let _ = SetWindowPos(
+                                    mpv_hwnd,
+                                    Some(HWND_TOP),
+                                    target.x,
+                                    target.y,
+                                    (target.width as i32).max(320),
+                                    (target.height as i32).max(240),
+                                    SWP_NOACTIVATE,
+                                );
+                            }
+                            if term_raw != 0 && IsWindow(Some(term_hwnd)).as_bool() {
+                                let _ = SetForegroundWindow(term_hwnd);
                             }
                         }
                         return;
@@ -936,12 +1005,21 @@ mod windows_impl {
 
     impl WinSurface {
         /// Spawns a dedicated Win32 message-pump thread that creates and owns the borderless
-        /// overlay `HWND`. Because this thread continuously pumps `GetMessageW`, maximizing,
-        /// minimizing, or resizing the host terminal NEVER deadlocks waiting on our `WndProc`.
-        pub(super) fn create() -> Result<Self> {
+        /// overlay `HWND`, pre-positioned on the active terminal monitor (and exact cell bounds
+        /// when `initial` is provided) BEFORE `libmpv` creates its D3D11/OpenGL swapchain.
+        pub(super) fn create(initial: Option<(Rect, u16, u16)>) -> Result<Self> {
             let owner = find_terminal_hwnd().ok_or_else(|| anyhow!("no host terminal HWND"))?;
             let owner_raw = SendHwnd(owner.0 as isize);
-            let desired = Arc::new(Mutex::new(DesiredState::default()));
+            let init_state = match initial {
+                Some((cell, term_cols, term_rows)) => DesiredState {
+                    cell,
+                    term_cols,
+                    term_rows,
+                    show: true,
+                },
+                None => DesiredState::default(),
+            };
+            let desired = Arc::new(Mutex::new(init_state));
             let desired_bg = Arc::clone(&desired);
             let (ready_tx, ready_rx) = mpsc::channel::<Result<SendHwnd>>();
 
@@ -949,6 +1027,25 @@ mod windows_impl {
                 .name("win-vid-overlay".into())
                 .spawn(move || {
                     let owner_hwnd = owner_raw.as_hwnd();
+                    // Compute initial screen coordinates on the host terminal's ACTUAL monitor so
+                    // D3D11/DXGI queries the right display output/DPI/refresh-rate from frame 0.
+                    let (init_x, init_y, init_w, init_h) = unsafe {
+                        if let Some((vp_x, vp_y, cw, ch)) = terminal_viewport_screen_rect(owner_hwnd) {
+                            if let Some((cell, cols, rows)) = initial {
+                                let px = cell_rect_to_pixels(cell, cols, rows, cw, ch);
+                                (
+                                    vp_x + px.x,
+                                    vp_y + px.y,
+                                    (px.width as i32).max(16),
+                                    (px.height as i32).max(16),
+                                )
+                            } else {
+                                (vp_x, vp_y, (cw as i32 / 2).max(320), (ch as i32 / 2).max(180))
+                            }
+                        } else {
+                            (0, 0, 320, 180)
+                        }
+                    };
                     // SAFETY: Registers a minimal Win32 class with `CS_OWNDC` once and creates a
                     // borderless `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` popup owned by `owner_hwnd`
                     // on this dedicated UI thread (no `WS_EX_TRANSPARENT`, avoiding DWM DXGI glitches;
@@ -980,10 +1077,10 @@ mod windows_impl {
                             PCWSTR(CLASS_NAME_UTF16.as_ptr()),
                             PCWSTR::null(),
                             WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
-                            0,
-                            0,
-                            320,
-                            180,
+                            init_x,
+                            init_y,
+                            init_w,
+                            init_h,
                             Some(owner_hwnd),
                             None,
                             Some(hinst),
@@ -1003,9 +1100,18 @@ mod windows_impl {
                         }
                     };
 
-                    let mut last_rect = (0i32, 0i32, 0i32, 0i32);
+                    let mut last_rect = (init_x, init_y, init_w, init_h);
                     let mut is_shown = false;
                     let mut timer_active = false;
+                    if initial.is_some() {
+                        // SAFETY: Show on the owning UI thread without stealing focus.
+                        unsafe {
+                            let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
+                            let _ = SetTimer(Some(overlay), TRACK_TIMER_ID, 80, None);
+                        }
+                        is_shown = true;
+                        timer_active = true;
+                    }
                     let mut msg = MSG::default();
 
                     // SAFETY: Standard blocking Win32 message loop for `overlay` (0% idle CPU).

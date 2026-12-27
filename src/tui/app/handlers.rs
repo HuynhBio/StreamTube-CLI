@@ -1717,17 +1717,24 @@ impl TuiApp {
         }
     }
 
-    pub fn handle_app_event(&mut self, ev: AppEvent) {
+    pub fn handle_app_event(&mut self, ev: AppEvent) -> bool {
         match ev {
             AppEvent::Redraw | AppEvent::DownloadsChanged | AppEvent::OfflineChanged => {
                 self.images.drain_ready();
+                true
             }
             AppEvent::Toast {
                 message,
                 actions,
                 duration,
-            } => self.push_toast(message, actions, duration),
-            AppEvent::Navigate(route) => self.navigate(route),
+            } => {
+                self.push_toast(message, actions, duration);
+                true
+            }
+            AppEvent::Navigate(route) => {
+                self.navigate(route);
+                true
+            }
             AppEvent::NeedDownloadDir { pending_count } => {
                 self.push_toast(
                     format!(
@@ -1738,6 +1745,7 @@ impl TuiApp {
                     Duration::from_secs(4),
                 );
                 self.open_file_browser(FileBrowserPurpose::DownloadDir);
+                true
             }
             AppEvent::NetworkStatusChanged { offline } => {
                 if offline {
@@ -1761,13 +1769,14 @@ impl TuiApp {
                         Duration::from_secs(2),
                     );
                 }
+                true
             }
             AppEvent::MediaCommand(cmd) => {
-                self.players.handle_media_command(cmd, self.spawn_network);
+                self.players.handle_media_command(cmd, self.spawn_network)
             }
             AppEvent::Mpv { player_id, event } => {
                 self.players
-                    .route_mpv_event(player_id, event, self.spawn_network);
+                    .route_mpv_event(player_id, event, self.spawn_network)
             }
         }
     }

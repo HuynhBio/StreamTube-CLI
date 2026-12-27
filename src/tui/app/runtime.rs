@@ -170,8 +170,9 @@ pub fn run_tui(initial_incognito: bool) -> Result<()> {
                     }
                 }
                 recv(bus_rx) -> msg => {
-                    if let Ok(ev) = msg {
-                        app.handle_app_event(ev);
+                    if let Ok(ev) = msg
+                        && app.handle_app_event(ev)
+                    {
                         dirty = true;
                     }
                 }
@@ -199,8 +200,9 @@ pub fn run_tui(initial_incognito: bool) -> Result<()> {
                     }
                 }
                 recv(bus_rx) -> msg => {
-                    if let Ok(ev) = msg {
-                        app.handle_app_event(ev);
+                    if let Ok(ev) = msg
+                        && app.handle_app_event(ev)
+                    {
                         dirty = true;
                     }
                 }
@@ -218,8 +220,9 @@ pub fn run_tui(initial_incognito: bool) -> Result<()> {
             dirty = true;
         }
         while let Ok(ev) = bus_rx.try_recv() {
-            app.handle_app_event(ev);
-            dirty = true;
+            if app.handle_app_event(ev) {
+                dirty = true;
+            }
         }
         while let Ok(res) = work_rx.try_recv() {
             app.handle_work_result(res);

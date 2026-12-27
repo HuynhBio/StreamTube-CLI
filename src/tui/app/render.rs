@@ -64,16 +64,22 @@ impl TuiApp {
             Some(s) => s.active_mode.label(),
             None => "Auto",
         };
-        let profile_name = store::kv_get("active_profile")
-            .and_then(|raw| raw.parse::<i64>().ok())
-            .and_then(|pid| {
-                store::profiles()
-                    .into_iter()
-                    .find(|p| p.id == pid)
-                    .map(|p| p.name)
-            })
-            .or_else(|| store::profiles().into_iter().next().map(|p| p.name))
-            .unwrap_or_else(|| "Default".to_string());
+        if self.cached_profile_name.is_empty()
+            || self.cached_profile_at.elapsed() >= Duration::from_secs(2)
+        {
+            self.cached_profile_name = store::kv_get("active_profile")
+                .and_then(|raw| raw.parse::<i64>().ok())
+                .and_then(|pid| {
+                    store::profiles()
+                        .into_iter()
+                        .find(|p| p.id == pid)
+                        .map(|p| p.name)
+                })
+                .or_else(|| store::profiles().into_iter().next().map(|p| p.name))
+                .unwrap_or_else(|| "Default".to_string());
+            self.cached_profile_at = Instant::now();
+        }
+        let tab_ref = &self.tabs[self.active_tab];
         let top_view = TopBarView {
             active_page_num,
             route_title: &tab_ref.title,
@@ -85,7 +91,7 @@ impl TuiApp {
             active_downloads,
             offline: net_offline,
             video_mode_label,
-            profile_name: &profile_name,
+            profile_name: &self.cached_profile_name,
         };
         let search_rect = render_top_bar(frame, top_area, &top_view, &self.theme, &mut self.hits);
 
@@ -96,10 +102,10 @@ impl TuiApp {
             .constraints([Constraint::Length(sidebar_w), Constraint::Min(20)])
             .split(body_area);
 
-        let subs = if incognito::active() {
-            Vec::new()
-        } else {
+        let subs = if (sidebar_w > 0 || self.drawer_open) && !incognito::active() {
             store::subscriptions()
+        } else {
+            Vec::new()
         };
         let active_route = self.active_tab().route.clone();
         let active_incog = self.active_tab().incognito || incognito::global_active();
