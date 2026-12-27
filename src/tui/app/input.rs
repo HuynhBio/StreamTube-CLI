@@ -1441,14 +1441,30 @@ impl TuiApp {
                 if let Some(ModalState::Help { scroll }) = &mut self.modal {
                     *scroll = scroll.saturating_add(3);
                 } else if self.modal.is_none() {
-                    self.move_selection(0, 1);
+                    let shorts_step = matches!(
+                        &self.active_tab().page,
+                        PageState::Shorts(st) if !st.comments_open
+                    );
+                    if shorts_step {
+                        self.handle_shorts_action(ShortsAction::NextShort);
+                    } else {
+                        self.move_selection(0, 1);
+                    }
                 }
             }
             MouseEventKind::ScrollUp => {
                 if let Some(ModalState::Help { scroll }) = &mut self.modal {
                     *scroll = scroll.saturating_sub(3);
                 } else if self.modal.is_none() {
-                    self.move_selection(0, -1);
+                    let shorts_step = matches!(
+                        &self.active_tab().page,
+                        PageState::Shorts(st) if !st.comments_open
+                    );
+                    if shorts_step {
+                        self.handle_shorts_action(ShortsAction::PrevShort);
+                    } else {
+                        self.move_selection(0, -1);
+                    }
                 }
             }
             MouseEventKind::Down(button) => {

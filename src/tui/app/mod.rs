@@ -1099,6 +1099,13 @@ impl TuiApp {
                         .find(|e| e.video.is_short)
                         .map(|e| e.video.id)
                 });
+                // Stop any previously playing regular video so it never lingers inside Shorts
+                // while the Shorts feed is resolving.
+                if let Some(sess) = self.players.active_session_mut()
+                    && sess.video.as_ref().is_some_and(|v| !v.is_short)
+                {
+                    sess.stop_for_switch();
+                }
                 if !spawn_net {
                     return;
                 }

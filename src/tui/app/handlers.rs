@@ -880,6 +880,16 @@ impl TuiApp {
             }
             return;
         }
+        // Route Short cards into the vertical Shorts player unless the user opted into WatchPage.
+        if video.is_short && !store::settings_snapshot().shorts_in_player {
+            let route = Route::Shorts(Some(video.id));
+            if new_tab {
+                self.open_tab(route, !background, false);
+            } else {
+                self.navigate(route);
+            }
+            return;
+        }
         if new_tab {
             self.open_tab(
                 Route::Watch {

@@ -405,6 +405,27 @@ impl PlayerSession {
         self.mpv.is_some() && !self.paused && self.video.is_some()
     }
 
+    /// Immediately stops the active stream and clears stale frames/metadata before loading
+    /// a different route (e.g. switching from a regular Watch video into Shorts).
+    pub fn stop_for_switch(&mut self) {
+        self.save_progress(true);
+        self.load_serial += 1;
+        self.awaiting_file_load = true;
+        self.load_dispatched = false;
+        if let Some(mpv) = &self.mpv {
+            let _ = mpv.command(&["stop"]);
+        }
+        self.video = None;
+        self.watch_info = None;
+        self.stream_info = None;
+        self.inline_grid = None;
+        self.latest_kitty_frame = None;
+        self.last_inline_serial = 0;
+        self.loading = true;
+        self.error = None;
+        events::request_redraw();
+    }
+
     /// Loads `video` into this player session (preserving queue if called via queue navigation).
     pub fn play_video(
         &mut self,
