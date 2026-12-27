@@ -243,6 +243,12 @@ pub struct PlayerSession {
     mpv: Option<Arc<Mpv>>,
     // Recovery, redraw throttling & background grace tracking
     load_serial: u64,
+    /// True after a new video/stream load begins until `libmpv` confirms `FileLoaded`.
+    /// Prevents stale `time-pos`/`eof-reached`/`EndFile` events from the previous video
+    /// from clobbering `load_serial` or triggering false error recovery.
+    awaiting_file_load: bool,
+    /// True once `loadfile` for the current `load_serial` has been dispatched to `libmpv`.
+    load_dispatched: bool,
     recover_attempts: u8,
     fallback_tried: bool,
     live_rejoins: u8,
@@ -375,6 +381,8 @@ impl PlayerSession {
             embed: None,
             mpv: None,
             load_serial: 0,
+            awaiting_file_load: false,
+            load_dispatched: false,
             recover_attempts: 0,
             fallback_tried: false,
             live_rejoins: 0,
@@ -408,16 +416,29 @@ impl PlayerSession {
         self.save_progress(true);
         self.load_serial += 1;
         let serial = self.load_serial;
+        // Immediately stop the previous stream and fence off stale `libmpv` events
+        // while the new video's streams resolve in the background.
+        self.awaiting_file_load = true;
+        self.load_dispatched = false;
+        if let Some(mpv) = &self.mpv {
+            let _ = mpv.command(&["stop"]);
+        }
 
         let s = store::settings_snapshot();
         let vid_id = video.id.clone();
         self.video = Some(video.clone());
+        self.watch_info = None;
+        self.stream_info = None;
         self.loading = true;
         self.error = None;
         self.buffering = false;
         self.time = start_secs.unwrap_or(0.0);
         self.duration = video.duration_secs.unwrap_or(0) as f64;
         self.is_live = video.is_live;
+        self.inline_grid = None;
+        self.latest_kitty_frame = None;
+        self.last_inline_serial = 0;
+        events::request_redraw();
         self.sub_text.clear();
         self.sub_translated.clear();
         self.sub_translate_cache.clear();
@@ -1654,7 +1675,6 @@ impl PlayerSession {
         let Some(mpv) = self.ensure_mpv() else {
             return;
         };
-        let _ = mpv.command(&["stop"]);
         self.apply_playback_props(&mpv);
         mpv.set(
             "vid",
@@ -1679,6 +1699,8 @@ impl PlayerSession {
             mpv.set("start", "none");
         }
         self.eof_handled = false;
+        self.awaiting_file_load = true;
+        self.load_dispatched = true;
         let _ = mpv.command(&["loadfile", file_path, "replace"]);
         self.paused = start_paused;
         self.sync_os_media();
@@ -1740,7 +1762,6 @@ impl PlayerSession {
         let Some(mpv) = self.ensure_mpv() else {
             return;
         };
-        let _ = mpv.command(&["stop"]);
         self.apply_playback_props(&mpv);
         mpv.set("vid", if audio_only { "no" } else { "auto" });
         // Cap lavf probe duration so HLS/DASH/EDL streams open promptly (matches Desktop).
@@ -1769,6 +1790,8 @@ impl PlayerSession {
             mpv.set("start", "none");
         }
         self.eof_handled = false;
+        self.awaiting_file_load = true;
+        self.load_dispatched = true;
         let _ = mpv.command(&["loadfile", &source_url, "replace"]);
         self.paused = start_paused;
         self.loading = false;
@@ -1788,6 +1811,8 @@ impl PlayerSession {
         streams::invalidate(&vid_id);
         self.load_serial += 1;
         let serial = self.load_serial;
+        self.awaiting_file_load = true;
+        self.load_dispatched = false;
         self.loading = true;
         self.error = None;
         self.eof_handled = false;
@@ -2300,7 +2325,7 @@ impl PlayerSession {
     pub fn handle_mpv_event(&mut self, event: MpvEvent, spawn_network: bool) -> bool {
         match event {
             MpvEvent::Frame => {
-                if self.active_mode != RenderMode::InlineTerminal {
+                if self.active_mode != RenderMode::InlineTerminal || self.awaiting_file_load {
                     return false;
                 }
                 if self.last_frame_redraw.elapsed() >= Duration::from_millis(30) {
@@ -2311,6 +2336,10 @@ impl PlayerSession {
                 }
             }
             MpvEvent::FileLoaded => {
+                if self.awaiting_file_load && !self.load_dispatched {
+                    return false;
+                }
+                self.awaiting_file_load = false;
                 self.loading = false;
                 self.error = None;
                 self.recover_attempts = 0;
@@ -2320,10 +2349,27 @@ impl PlayerSession {
                 true
             }
             MpvEvent::PlaybackRestart => {
+                if self.awaiting_file_load {
+                    return false;
+                }
                 self.buffering = false;
                 true
             }
             MpvEvent::Prop(name, val) => {
+                if self.awaiting_file_load
+                    && matches!(
+                        name,
+                        "time-pos"
+                            | "duration"
+                            | "eof-reached"
+                            | "paused-for-cache"
+                            | "sub-text"
+                            | "demuxer-cache-time"
+                            | "demuxer-cache-state"
+                    )
+                {
+                    return false;
+                }
                 let mut urgent = true;
                 match (name, val) {
                     ("time-pos", PropValue::Double(t)) if t.is_finite() => {
@@ -2413,6 +2459,10 @@ impl PlayerSession {
                 should_redraw
             }
             MpvEvent::EndFile { eof, error } => {
+                // Ignore stale `EndFile` emitted while stopping/replacing a previous video.
+                if self.awaiting_file_load && (!self.load_dispatched || error.is_none()) {
+                    return false;
+                }
                 self.save_progress(true);
                 if let Some(err) = error {
                     // 1. Initial stream open failed -> try yt-dlp fallback once (matches Desktop).
@@ -2529,6 +2579,8 @@ impl PlayerSession {
     pub fn teardown_engine(&mut self) {
         self.save_progress(true);
         self.player_id = NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed);
+        self.awaiting_file_load = false;
+        self.load_dispatched = false;
         if let Some(embed) = &mut self.embed {
             embed.set_visible(false);
         }
@@ -2558,6 +2610,8 @@ impl PlayerSession {
     pub fn teardown_engine_sync(&mut self) {
         self.save_progress(true);
         self.player_id = NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed);
+        self.awaiting_file_load = false;
+        self.load_dispatched = false;
         if let Some(embed) = &mut self.embed {
             embed.set_visible(false);
         }
@@ -3039,6 +3093,45 @@ mod tests {
         assert!(sess.unskip_last());
         assert!((sess.time - 30.5).abs() < 0.01);
         assert!(sess.exempt_uuids.contains("uuid-123"));
+    }
+
+    #[test]
+    fn stale_mpv_events_ignored_while_switching_videos() {
+        let mut sess = PlayerSession::new(1, false);
+        sess.play_video(
+            VideoItem {
+                id: "new_video_id".into(),
+                title: "New Video".into(),
+                duration_secs: Some(300),
+                ..Default::default()
+            },
+            None,
+            None,
+            false,
+        );
+        let serial_before = sess.load_serial;
+        assert!(sess.awaiting_file_load);
+        assert!(!sess.load_dispatched);
+
+        // Stale events from the old video must NOT overwrite time, trigger EOF, or bump load_serial.
+        assert!(!sess.handle_mpv_event(MpvEvent::Prop("time-pos", PropValue::Double(142.5)), false));
+        assert!((sess.time - 0.0).abs() < 0.001);
+        assert!(!sess.handle_mpv_event(
+            MpvEvent::EndFile {
+                eof: false,
+                error: Some("stale abort".into()),
+            },
+            false,
+        ));
+        assert_eq!(sess.load_serial, serial_before);
+        assert!(sess.error.is_none());
+
+        // Once the new loadfile is dispatched and FileLoaded fires, events resume normally.
+        sess.load_dispatched = true;
+        assert!(sess.handle_mpv_event(MpvEvent::FileLoaded, false));
+        assert!(!sess.awaiting_file_load);
+        assert!(sess.handle_mpv_event(MpvEvent::Prop("time-pos", PropValue::Double(5.0)), false));
+        assert!((sess.time - 5.0).abs() < 0.001);
     }
 
     #[test]

@@ -314,8 +314,26 @@ impl TuiApp {
                 }
             }
             WatchAction::PlayQueueIndex(i) => {
-                if let Some(s) = self.players.active_session_mut() {
-                    s.play_queue_index(i, spawn_net);
+                let next_meta = self
+                    .players
+                    .active_session_mut()
+                    .and_then(|s| {
+                        let meta = s.queue.get(i).map(|v| (v.id.clone(), v.title.clone()));
+                        if meta.is_some() {
+                            s.play_queue_index(i, spawn_net);
+                        }
+                        meta
+                    });
+                if let Some((id, title)) = next_meta {
+                    let tab = self.active_tab_mut();
+                    let new_route = Route::Watch {
+                        id,
+                        playlist: None,
+                        start: None,
+                    };
+                    tab.page = PageState::for_route(&new_route);
+                    tab.route = new_route;
+                    tab.title = title;
                 }
             }
             WatchAction::MoveQueueUp(i) => {

@@ -1910,6 +1910,41 @@ impl TuiApp {
         if auto_more {
             self.trigger_load_more();
         }
+        // Debounced stream prefetch (400ms, single worker thread) for the currently highlighted
+        // video so pressing Enter switches streams near-instantly from cache.
+        if self.spawn_network
+            && !self.active_tab().incognito
+            && !incognito::global_active()
+            && !offline::is_network_offline()
+        {
+            let hover_id = match &self.active_tab().page {
+                PageState::Watch(st) => match st.side_tab {
+                    WatchSideTab::UpNext => self
+                        .players
+                        .active_session()
+                        .and_then(|s| s.watch_info.as_ref())
+                        .and_then(|w| {
+                            w.related
+                                .iter()
+                                .filter_map(|i| i.as_video())
+                                .nth(st.side_selected)
+                                .map(|v| v.id.clone())
+                        }),
+                    WatchSideTab::Queue => self
+                        .players
+                        .active_session()
+                        .and_then(|s| s.queue.get(st.side_selected))
+                        .map(|v| v.id.clone()),
+                    _ => None,
+                },
+                _ => self.active_tab().video_at(clamped).map(|v| v.id),
+            };
+            if let Some(vid_id) = hover_id
+                && !vid_id.is_empty()
+            {
+                crate::core::api::streams::prefetch_on_hover(&vid_id);
+            }
+        }
     }
 
     pub(super) fn move_selection(&mut self, dx: isize, dy: isize) {
@@ -2066,6 +2101,43 @@ impl TuiApp {
                     self.handle_settings_action(SettingsAction::ActivateRow(id));
                 }
             }
+            PageState::Watch(st) => match st.side_tab {
+                WatchSideTab::UpNext => {
+                    if background_tab {
+                        let vid = self
+                            .players
+                            .active_session()
+                            .and_then(|s| s.watch_info.as_ref())
+                            .and_then(|w| {
+                                w.related
+                                    .iter()
+                                    .filter_map(|i| i.as_video())
+                                    .nth(idx)
+                                    .cloned()
+                            });
+                        if let Some(v) = vid {
+                            self.open_video(v, true, true);
+                        }
+                    } else {
+                        self.handle_watch_action(WatchAction::PlayRelated(idx));
+                    }
+                }
+                WatchSideTab::Queue => {
+                    self.handle_watch_action(WatchAction::PlayQueueIndex(idx));
+                }
+                WatchSideTab::Chapters => {
+                    let start = self
+                        .players
+                        .active_session()
+                        .and_then(|s| s.watch_info.as_ref())
+                        .and_then(|w| w.chapters.get(idx))
+                        .map(|c| c.start);
+                    if let Some(secs) = start {
+                        self.handle_watch_action(WatchAction::SeekTo(secs));
+                    }
+                }
+                _ => {}
+            },
             _ => {
                 if let Some(v) = self.active_tab().video_at(idx) {
                     self.open_video(v, background_tab, background_tab);
