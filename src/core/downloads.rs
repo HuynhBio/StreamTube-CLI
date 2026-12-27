@@ -1054,16 +1054,18 @@ fn format_hms(secs: u64) -> String {
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
 }
 
-/// Extracts the normalized executable stem (ignoring parent directory names).
+/// Extracts the normalized executable stem (ignoring parent directory names
+/// across both POSIX `/` and Windows `\` path separators).
 fn external_player_stem(exe: &str) -> String {
     let trimmed = exe.trim().trim_matches('"');
     if let Some(app_id) = trimmed.strip_prefix("flatpak:") {
         return app_id.rsplit('.').next().unwrap_or(app_id).to_ascii_lowercase();
     }
-    std::path::Path::new(trimmed)
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    std::path::Path::new(basename)
         .file_stem()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_else(|| trimmed.to_ascii_lowercase())
+        .unwrap_or_else(|| basename.to_ascii_lowercase())
 }
 
 /// Builds the CLI arguments for launching an external media player.
