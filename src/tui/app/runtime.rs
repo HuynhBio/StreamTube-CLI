@@ -72,6 +72,11 @@ impl Drop for TerminalGuard {
 fn restore_terminal_now() {
     let _ = disable_raw_mode();
     let mut stdout = io::stdout();
+    // Ensure no stale Kitty Graphics inline video image remains on exit or panic.
+    let del_kitty = crate::tui::kitty_video::format_delete_sequence(
+        crate::tui::kitty_video::KITTY_VIDEO_IMAGE_ID,
+    );
+    let _ = io::Write::write_all(&mut stdout, del_kitty.as_bytes());
     let _ = execute!(
         stdout,
         DisableBracketedPaste,
@@ -79,6 +84,7 @@ fn restore_terminal_now() {
         LeaveAlternateScreen
     );
     let _ = crossterm::execute!(stdout, crossterm::cursor::Show);
+    let _ = io::Write::flush(&mut stdout);
 }
 
 fn install_panic_hook() {
@@ -133,6 +139,9 @@ pub fn run_tui(initial_incognito: bool) -> Result<()> {
             select! {
                 recv(term_rx) -> msg => {
                     if let Ok(ev) = msg {
+                        if matches!(ev, TermEvent::Resize(_, _)) {
+                            kitty_presenter.clear();
+                        }
                         handle_term_event(&mut app, ev);
                         dirty = true;
                     }
@@ -159,6 +168,9 @@ pub fn run_tui(initial_incognito: bool) -> Result<()> {
             select! {
                 recv(term_rx) -> msg => {
                     if let Ok(ev) = msg {
+                        if matches!(ev, TermEvent::Resize(_, _)) {
+                            kitty_presenter.clear();
+                        }
                         handle_term_event(&mut app, ev);
                         dirty = true;
                     }

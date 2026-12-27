@@ -21,27 +21,6 @@ use std::collections::HashMap;
 use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 
-/// Returns `true` for shortcuts that apply to the terminal TUI (filtering out
-/// Desktop/browser-only shortcuts like multi-tab, window zoom, screenshot, rotate).
-pub fn is_terminal_shortcut(action: shortcuts::Action) -> bool {
-    use shortcuts::Action;
-    !matches!(
-        action,
-        Action::NewWindow
-            | Action::ZoomIn
-            | Action::ZoomOut
-            | Action::ResetZoom
-            | Action::FillWindow
-            | Action::RotateVideo
-            | Action::Screenshot
-            | Action::NewTab
-            | Action::NewIncognitoTab
-            | Action::CloseTab
-            | Action::NextTab
-            | Action::PrevTab
-    )
-}
-
 /// Interactive command available in the `:` / `Ctrl+P` Command Palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteCommand {
@@ -144,7 +123,7 @@ impl PaletteCommand {
             Self::PlayPause => "Toggle Play / Pause (Space)",
             Self::AudioOnly => "Toggle Audio-Only / Music mode",
             Self::KittyMode => "Switch to Inline (Kitty HD) video inside terminal",
-            Self::CycleRenderMode => "Cycle video mode (Embedded / PiP / Inline / Audio)",
+            Self::CycleRenderMode => "Cycle video mode (Embedded / Side Window / Inline / Audio)",
             Self::CycleQuality => "Cycle playback quality (360p..2160p)",
             Self::ToggleCaptions => "Toggle subtitles / captions (c)",
             Self::ToggleSubTranslate => "Toggle bilingual subtitle translation",
@@ -827,7 +806,7 @@ pub fn render_help_modal(
             Style::default().fg(theme.accent).add_modifier(Modifier::BOLD),
         )));
         for &action in shortcuts::ALL {
-            if action.category() != cat || !is_terminal_shortcut(action) {
+            if action.category() != cat {
                 continue;
             }
             let bind = shortcuts::display_for(overrides, action);

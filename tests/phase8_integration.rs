@@ -137,7 +137,10 @@ fn tui_snapshots_render_cleanly_across_resolutions_with_zero_idle_cpu_timer() {
             "Home frame missing expected chip/brand at {w}x{h}"
         );
         if w >= 120 {
-            assert!(home_snap.contains("StreamTube"), "Wide Home frame missing brand at {w}x{h}");
+            assert!(
+                home_snap.contains("[s]") && home_snap.contains("1:Explore"),
+                "Wide Home frame missing spec 1-line header at {w}x{h}"
+            );
         }
 
         // 2. Watch with Heatmap + Bilingual Subtitles + Shazam + Comments

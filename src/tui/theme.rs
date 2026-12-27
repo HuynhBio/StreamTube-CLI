@@ -18,19 +18,21 @@ pub const ACCENT_PALETTE: &[(u32, &str)] = &[
     (0xffa000, "Amber"),
 ];
 
-/// Supported TUI theme presets.
+/// Supported TUI theme presets (Catppuccin Mocha default + Tokyo Night + Light + OLED).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
     Dark,
+    TokyoNight,
     Light,
     Oled,
 }
 
 impl ThemeMode {
-    pub const ALL: &[Self] = &[Self::Dark, Self::Light, Self::Oled];
+    pub const ALL: &[Self] = &[Self::Dark, Self::TokyoNight, Self::Light, Self::Oled];
 
     pub fn from_setting(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "tokyo" | "tokyonight" | "tokyo-night" | "tokyo_night" => Self::TokyoNight,
             "light" => Self::Light,
             "oled" | "black" => Self::Oled,
             "system" => {
@@ -47,6 +49,7 @@ impl ThemeMode {
     pub fn setting_value(self) -> &'static str {
         match self {
             Self::Dark => "dark",
+            Self::TokyoNight => "tokyo-night",
             Self::Light => "light",
             Self::Oled => "oled",
         }
@@ -54,7 +57,8 @@ impl ThemeMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Dark => "Dark",
+            Self::Dark => "Catppuccin Mocha",
+            Self::TokyoNight => "Tokyo Night",
             Self::Light => "Light",
             Self::Oled => "OLED",
         }
@@ -62,7 +66,8 @@ impl ThemeMode {
 
     pub fn next(self) -> Self {
         match self {
-            Self::Dark => Self::Light,
+            Self::Dark => Self::TokyoNight,
+            Self::TokyoNight => Self::Light,
             Self::Light => Self::Oled,
             Self::Oled => Self::Dark,
         }
@@ -125,32 +130,61 @@ impl Theme {
         let accent = rgb_color(accent_hex);
         let accent_fg = contrasting_fg(accent_hex);
         match mode {
+            // Catppuccin Mocha (TrueColor 24-bit default)
             ThemeMode::Dark => Self {
                 mode,
                 accent_hex,
-                bg: rgb_color(0x0f0f0f),
-                surface: rgb_color(0x212121),
-                surface2: rgb_color(0x282828),
-                hover: rgb_color(0x3a3a3a),
-                border: rgb_color(0x303030),
-                text: rgb_color(0xf1f1f1),
-                text2: rgb_color(0xaaaaaa),
-                text3: rgb_color(0x717171),
+                bg: rgb_color(0x1e1e2e),
+                surface: rgb_color(0x181825),
+                surface2: rgb_color(0x313244),
+                hover: rgb_color(0x45475a),
+                border: rgb_color(0x585b70),
+                text: rgb_color(0xcdd6f4),
+                text2: rgb_color(0xbac2de),
+                text3: rgb_color(0x7f849c),
                 accent,
                 accent_fg,
-                link: rgb_color(0x3ea6ff),
-                chip: rgb_color(0x272727),
-                chip_active_bg: rgb_color(0xf1f1f1),
-                chip_active_fg: rgb_color(0x0f0f0f),
-                members: rgb_color(0x2ba640),
-                live: rgb_color(0xff2d2d),
-                incognito: rgb_color(0xa855f7),
-                incognito_border: rgb_color(0x9333ea),
-                ai_badge: rgb_color(0xf59e0b),
-                offline_badge: rgb_color(0x10b981),
-                warning: rgb_color(0xffa000),
-                error: rgb_color(0xef4444),
-                scrim: rgb_color(0x080808),
+                link: rgb_color(0x89b4fa),
+                chip: rgb_color(0x313244),
+                chip_active_bg: rgb_color(0xcdd6f4),
+                chip_active_fg: rgb_color(0x1e1e2e),
+                members: rgb_color(0xa6e3a1),
+                live: rgb_color(0xf38ba8),
+                incognito: rgb_color(0xcba6f7),
+                incognito_border: rgb_color(0xb4befe),
+                ai_badge: rgb_color(0xf9e2af),
+                offline_badge: rgb_color(0xa6e3a1),
+                warning: rgb_color(0xfab387),
+                error: rgb_color(0xf38ba8),
+                scrim: rgb_color(0x11111b),
+            },
+            // Tokyo Night (TrueColor 24-bit)
+            ThemeMode::TokyoNight => Self {
+                mode,
+                accent_hex,
+                bg: rgb_color(0x1a1b26),
+                surface: rgb_color(0x16161e),
+                surface2: rgb_color(0x24283b),
+                hover: rgb_color(0x292e42),
+                border: rgb_color(0x414868),
+                text: rgb_color(0xc0caf5),
+                text2: rgb_color(0xa9b1d6),
+                text3: rgb_color(0x565f89),
+                accent,
+                accent_fg,
+                link: rgb_color(0x7aa2f7),
+                chip: rgb_color(0x24283b),
+                chip_active_bg: rgb_color(0xc0caf5),
+                chip_active_fg: rgb_color(0x1a1b26),
+                members: rgb_color(0x9ece6a),
+                live: rgb_color(0xf7768e),
+                incognito: rgb_color(0xbb9af7),
+                incognito_border: rgb_color(0x9d7cd8),
+                ai_badge: rgb_color(0xe0af68),
+                offline_badge: rgb_color(0x9ece6a),
+                warning: rgb_color(0xff9e64),
+                error: rgb_color(0xf7768e),
+                scrim: rgb_color(0x101018),
             },
             ThemeMode::Oled => Self {
                 mode,
@@ -388,16 +422,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supports_all_three_themes_and_seven_accents() {
-        assert_eq!(ThemeMode::ALL.len(), 3);
+    fn supports_all_themes_and_seven_accents() {
+        assert_eq!(ThemeMode::ALL.len(), 4);
         assert_eq!(ACCENT_PALETTE.len(), 7);
         let dark = Theme::new(ThemeMode::Dark, 0xff0033);
+        let tokyo = Theme::new(ThemeMode::TokyoNight, 0x3ea6ff);
         let light = Theme::new(ThemeMode::Light, 0x3ea6ff);
         let oled = Theme::new(ThemeMode::Oled, 0x2ba640);
-        assert_eq!(dark.bg, Color::Rgb(0x0f, 0x0f, 0x0f));
+        assert_eq!(dark.bg, Color::Rgb(0x1e, 0x1e, 0x2e));
+        assert_eq!(tokyo.bg, Color::Rgb(0x1a, 0x1b, 0x26));
         assert_eq!(light.bg, Color::Rgb(0xff, 0xff, 0xff));
         assert_eq!(oled.bg, Color::Rgb(0x00, 0x00, 0x00));
         assert_eq!(dark.accent_name(), "Red");
+        assert_eq!(tokyo.accent_name(), "Blue");
         assert_eq!(light.accent_name(), "Blue");
         assert_eq!(oled.accent_name(), "Green");
         assert_eq!(next_accent(0xff0033), 0xf0307e);

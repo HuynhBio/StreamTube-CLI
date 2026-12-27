@@ -488,7 +488,6 @@ pub fn render_watch_page(
                     }
                 }
                 RenderMode::PipWindow => {
-                    embed_rect = Some(inner);
                     let thumb = sess
                         .video
                         .as_ref()
@@ -505,7 +504,7 @@ pub fn render_watch_page(
                     render_bilingual_subtitle_overlay(frame, inner, sess, theme);
                     let banner = format!(
                         " ⧉ {} — {}",
-                        t("PiP GPU window active"),
+                        t("Side video window active (right)"),
                         t("2-way TUI shortcuts synced ([v] switch mode)")
                     );
                     frame.render_widget(
@@ -1728,7 +1727,8 @@ fn render_up_next_panel(
 }
 
 /// Renders a sleek 1-line persistent "Now Playing" bar above the status bar
-/// whenever playback continues in the background, never occluding list content.
+/// with play/pause status, SponsorBlock-colored progress bar, volume, `[v]` mode,
+/// and quick `[S]` Shazam / `[K]` LAN Cast buttons — never occluding list content.
 pub fn render_now_playing_bar(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1758,19 +1758,30 @@ pub fn render_now_playing_bar(
     );
     hits.push(play_rect, HitAction::Watch(WatchAction::TogglePause));
 
+    let vol_s = if sess.muted {
+        " 🔇0%".to_string()
+    } else {
+        format!(" 🔊{:.0}%", sess.volume)
+    };
+    let mode_s = format!(" [v:{}]", sess.active_mode.label());
     let time_s = format!(
-        " [{}/{}] ",
+        " {}/{}",
         format_time(sess.time),
         format_time(sess.duration)
     );
-    let actions_s = if area.width >= 76 {
-        " [Enter:Watch] [×] "
-    } else {
-        " [⤢] [×] "
-    };
-    let close_w = 4u16;
-    let exp_w = (UnicodeWidthStr::width(actions_s) as u16).saturating_sub(close_w);
-    let right_w = UnicodeWidthStr::width(time_s.as_str()) as u16 + exp_w + close_w;
+    let show_extras = area.width >= 96;
+    let shazam_s = if show_extras { " [S]" } else { "" };
+    let cast_s = if show_extras { " [K]" } else { "" };
+    let close_s = " [×]";
+
+    let bar_cols: u16 = if area.width >= 84 { 14 } else { 0 };
+    let right_w = UnicodeWidthStr::width(time_s.as_str()) as u16
+        + (if bar_cols > 0 { bar_cols + 1 } else { 0 })
+        + UnicodeWidthStr::width(vol_s.as_str()) as u16
+        + UnicodeWidthStr::width(mode_s.as_str()) as u16
+        + UnicodeWidthStr::width(shazam_s) as u16
+        + UnicodeWidthStr::width(cast_s) as u16
+        + UnicodeWidthStr::width(close_s) as u16;
 
     let title = sess
         .video
@@ -1796,25 +1807,79 @@ pub fn render_now_playing_bar(
         hits.push(tr, HitAction::Watch(WatchAction::ExpandMiniPlayer));
     }
 
-    let time_x = area.x + area.width.saturating_sub(right_w);
+    let mut rx = area.x + area.width.saturating_sub(right_w);
+
+    // Compact SponsorBlock-colored progress bar
+    if bar_cols > 0 && rx + bar_cols < area.x + area.width {
+        let dur = sess.duration.max(1.0);
+        let play_col = ((sess.time / dur).clamp(0.0, 1.0) * bar_cols as f64).round() as u16;
+        let mut spans: Vec<Span<'static>> = Vec::with_capacity(bar_cols as usize);
+        for c in 0..bar_cols {
+            let t_sec = (c as f64 + 0.5) / bar_cols as f64 * dur;
+            let sb_col = sess
+                .segments
+                .iter()
+                .find(|seg| t_sec >= seg.start && t_sec <= seg.end)
+                .map(|seg| rgb_color(services::sponsor_category_color(&seg.category)));
+            if let Some(col) = sb_col {
+                spans.push(Span::styled("━", Style::default().fg(col).bg(bar_bg)));
+            } else if c < play_col {
+                spans.push(Span::styled("━", Style::default().fg(theme.accent).bg(bar_bg)));
+            } else {
+                spans.push(Span::styled("─", Style::default().fg(theme.border).bg(bar_bg)));
+            }
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(rx + 1, y, bar_cols, 1));
+        rx += bar_cols + 1;
+    }
+
     let time_w = UnicodeWidthStr::width(time_s.as_str()) as u16;
     frame.render_widget(
         Paragraph::new(time_s).style(Style::default().fg(theme.text2).bg(bar_bg)),
-        Rect::new(time_x, y, time_w, 1),
+        Rect::new(rx, y, time_w, 1),
     );
+    rx += time_w;
 
-    let exp_x = time_x + time_w;
-    let exp_lbl = if area.width >= 76 { " [Enter:Watch]" } else { " [⤢]" };
-    let exp_rect = Rect::new(exp_x, y, exp_w, 1);
+    let vol_w = UnicodeWidthStr::width(vol_s.as_str()) as u16;
     frame.render_widget(
-        Paragraph::new(exp_lbl).style(Style::default().fg(theme.link).bg(bar_bg)),
-        exp_rect,
+        Paragraph::new(vol_s).style(Style::default().fg(theme.text2).bg(bar_bg)),
+        Rect::new(rx, y, vol_w, 1),
     );
-    hits.push(exp_rect, HitAction::Watch(WatchAction::ExpandMiniPlayer));
+    rx += vol_w;
 
-    let close_rect = Rect::new(area.x + area.width.saturating_sub(close_w), y, close_w, 1);
+    let mode_w = UnicodeWidthStr::width(mode_s.as_str()) as u16;
+    let mode_r = Rect::new(rx, y, mode_w, 1);
     frame.render_widget(
-        Paragraph::new(" [×]").style(Style::default().fg(theme.error).bg(bar_bg)),
+        Paragraph::new(mode_s).style(Style::default().fg(theme.link).bg(bar_bg)),
+        mode_r,
+    );
+    hits.push(mode_r, HitAction::Watch(WatchAction::CycleRenderMode));
+    rx += mode_w;
+
+    if show_extras {
+        let sw = UnicodeWidthStr::width(shazam_s) as u16;
+        let sr = Rect::new(rx, y, sw, 1);
+        frame.render_widget(
+            Paragraph::new(shazam_s).style(Style::default().fg(theme.ai_badge).bg(bar_bg)),
+            sr,
+        );
+        hits.push(sr, HitAction::Watch(WatchAction::IdentifyMusicShazam));
+        rx += sw;
+
+        let cw = UnicodeWidthStr::width(cast_s) as u16;
+        let cr = Rect::new(rx, y, cw, 1);
+        frame.render_widget(
+            Paragraph::new(cast_s).style(Style::default().fg(theme.offline_badge).bg(bar_bg)),
+            cr,
+        );
+        hits.push(cr, HitAction::Watch(WatchAction::OpenLanCast));
+        rx += cw;
+    }
+
+    let close_w = UnicodeWidthStr::width(close_s) as u16;
+    let close_rect = Rect::new(rx, y, close_w, 1);
+    frame.render_widget(
+        Paragraph::new(close_s).style(Style::default().fg(theme.error).bg(bar_bg)),
         close_rect,
     );
     hits.push(close_rect, HitAction::Watch(WatchAction::DismissMiniPlayer));

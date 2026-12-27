@@ -12,7 +12,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 /// Height of one compact item in the Master list (Title line + Channel/Meta line).
@@ -293,29 +293,31 @@ fn render_preview_pane(
     let max_y = pad.y + pad.height;
     let w = pad.width as usize;
 
-    // Wrapped title (2 lines)
-    let (l1, l2) = split_two_lines(&video.title, w);
-    if y < max_y {
+    // Full wrapped title (with cached DeArrow clean title when enabled, up to 4 lines — never truncated!)
+    let dearrow_title = if store::settings_snapshot().dearrow_titles {
+        crate::core::api::services::branding_cached(&video.id)
+            .flatten()
+            .and_then(|b| b.title)
+    } else {
+        None
+    };
+    let display_title = dearrow_title.as_deref().unwrap_or(&video.title);
+    let title_clean = display_title.replace(['\r', '\n', '\t'], " ");
+    let title_rows = (((UnicodeWidthStr::width(title_clean.as_str()) + w.saturating_sub(1)) / w.max(1)) as u16)
+        .clamp(1, 4)
+        .min(max_y.saturating_sub(y));
+    if title_rows > 0 {
         frame.render_widget(
-            Paragraph::new(l1).style(
-                Style::default()
-                    .fg(theme.text)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Rect::new(pad.x, y, pad.width, 1),
+            Paragraph::new(title_clean)
+                .wrap(Wrap { trim: true })
+                .style(
+                    Style::default()
+                        .fg(theme.text)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            Rect::new(pad.x, y, pad.width, title_rows),
         );
-        y += 1;
-    }
-    if !l2.is_empty() && y < max_y {
-        frame.render_widget(
-            Paragraph::new(l2).style(
-                Style::default()
-                    .fg(theme.text)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Rect::new(pad.x, y, pad.width, 1),
-        );
-        y += 1;
+        y += title_rows;
     }
 
     // Channel
@@ -393,41 +395,4 @@ fn render_preview_pane(
             Rect::new(pad.x, max_y - 1, pad.width, 1),
         );
     }
-}
-
-/// Splits a video title cleanly into two grapheme-safe lines fitting `max_cols`.
-fn split_two_lines(title: &str, max_cols: usize) -> (String, String) {
-    if max_cols == 0 {
-        return (String::new(), String::new());
-    }
-    let clean = title.replace(['\r', '\n', '\t'], " ");
-    if UnicodeWidthStr::width(clean.as_str()) <= max_cols {
-        return (fit_text(&clean, max_cols), String::new());
-    }
-    let mut line1 = String::new();
-    let mut rest = String::new();
-    let mut used = 0usize;
-    let mut overflow = false;
-    for word in clean.split_whitespace() {
-        let ww = UnicodeWidthStr::width(word);
-        let sep = if line1.is_empty() { 0 } else { 1 };
-        if !overflow && used + sep + ww <= max_cols {
-            if sep == 1 {
-                line1.push(' ');
-                used += 1;
-            }
-            line1.push_str(word);
-            used += ww;
-        } else {
-            overflow = true;
-            if !rest.is_empty() {
-                rest.push(' ');
-            }
-            rest.push_str(word);
-        }
-    }
-    if line1.is_empty() {
-        return (fit_text(&clean, max_cols), String::new());
-    }
-    (fit_text(&line1, max_cols), fit_text(&rest, max_cols))
 }

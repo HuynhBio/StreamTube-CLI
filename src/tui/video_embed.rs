@@ -65,15 +65,18 @@ pub fn detect_embed_support() -> EmbedSupport {
 
     #[cfg(target_os = "linux")]
     {
-        let has_x11_wid = std::env::var("WINDOWID")
-            .ok()
-            .and_then(|s| parse_window_id(&s))
-            .is_some();
         let has_display = std::env::var_os("DISPLAY").is_some();
         let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        if has_x11_wid && has_display && !has_wayland {
-            EmbedSupport::LinuxX11WindowId
-        } else if has_wayland || has_display {
+        if has_display && !has_wayland {
+            let has_x11_wid = std::env::var("WINDOWID")
+                .ok()
+                .and_then(|s| parse_window_id(&s))
+                .is_some();
+            if has_x11_wid || linux_impl::X11Surface::has_focused_x11_window() {
+                return EmbedSupport::LinuxX11WindowId;
+            }
+        }
+        if has_wayland || has_display {
             EmbedSupport::WaylandPipOnly
         } else {
             EmbedSupport::TerminalOnly
@@ -129,12 +132,12 @@ pub fn cell_rect_to_pixels(
     }
 }
 
-/// Dedicated Wayland `app_id` assigned to `libmpv` PiP windows so Wayland compositors
-/// (`niri`, `Hyprland`, `Sway`) can match reliably from frame 0 before the title updates.
-pub const WAYLAND_PIP_APP_ID: &str = "streamtube-pip";
+/// Dedicated Wayland `app_id` assigned to `libmpv` side video windows so compositors
+/// (`niri`, `Hyprland`, `Sway`, GNOME, KDE) can match reliably from frame 0.
+pub const WAYLAND_PIP_APP_ID: &str = "streamtube-video";
 
 /// Parses `niri msg --json windows` output and returns the numeric window `id` matching
-/// `WAYLAND_PIP_APP_ID` first, then exact `window_title`, then `"StreamTube PiP"` prefix.
+/// `WAYLAND_PIP_APP_ID` first, then exact `window_title`, then `"StreamTube Video"` prefix.
 pub fn find_niri_window_id(windows_json: &str, window_title: &str) -> Option<u64> {
     let list: serde_json::Value = serde_json::from_str(windows_json).ok()?;
     let arr = list.as_array()?;
@@ -154,11 +157,11 @@ pub fn find_niri_window_id(windows_json: &str, window_title: &str) -> Option<u64
     }) {
         return Some(id);
     }
-    // 3. Fallback: any StreamTube PiP window
+    // 3. Fallback: any StreamTube Video window
     arr.iter().find_map(|w| {
         w.get("title")
             .and_then(|t| t.as_str())
-            .filter(|t| t.starts_with("StreamTube PiP"))
+            .filter(|t| t.starts_with("StreamTube Video") || t.starts_with("StreamTube PiP"))
             .and_then(|_| w.get("id").and_then(|v| v.as_u64()))
     })
 }
@@ -169,292 +172,8 @@ pub fn parse_niri_focused_window_id(json: &str) -> Option<u64> {
     v.get("id").and_then(|id| id.as_u64())
 }
 
-/// Parses `niri msg --json focused-output` and returns `(logical_width, logical_height)`.
-pub fn parse_niri_output_size(json: &str) -> Option<(u32, u32)> {
-    let v: serde_json::Value = serde_json::from_str(json).ok()?;
-    let logical = v.get("logical")?;
-    let w = logical.get("width").and_then(|x| x.as_u64())? as u32;
-    let h = logical.get("height").and_then(|y| y.as_u64())? as u32;
-    (w > 0 && h > 0).then_some((w, h))
-}
-
-/// Logical geometry of a `niri` window extracted from `niri msg --json windows`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NiriWindowGeom {
-    pub win_w: u32,
-    pub win_h: u32,
-    pub offset_x: i32,
-    pub offset_y: i32,
-    pub tile_x: Option<i32>,
-    pub tile_y: Option<i32>,
-}
-
-/// Parses a specific window's `layout` geometry from `niri msg --json windows`.
-pub fn parse_niri_window_layout(windows_json: &str, window_id: u64) -> Option<NiriWindowGeom> {
-    let list: serde_json::Value = serde_json::from_str(windows_json).ok()?;
-    let win = list
-        .as_array()?
-        .iter()
-        .find(|w| w.get("id").and_then(|v| v.as_u64()) == Some(window_id))?;
-    let layout = win.get("layout")?;
-    let ws = layout.get("window_size")?.as_array()?;
-    let win_w = ws.first()?.as_i64()?.max(1) as u32;
-    let win_h = ws.get(1)?.as_i64()?.max(1) as u32;
-    let (offset_x, offset_y) = layout
-        .get("window_offset_in_tile")
-        .and_then(|v| v.as_array())
-        .and_then(|a| Some((a.first()?.as_f64()?.round() as i32, a.get(1)?.as_f64()?.round() as i32)))
-        .unwrap_or((0, 0));
-    let (tile_x, tile_y) = layout
-        .get("tile_pos_in_workspace_view")
-        .and_then(|v| v.as_array())
-        .and_then(|a| Some((Some(a.first()?.as_f64()?.round() as i32), Some(a.get(1)?.as_f64()?.round() as i32))))
-        .unwrap_or((None, None));
-    Some(NiriWindowGeom {
-        win_w,
-        win_h,
-        offset_x,
-        offset_y,
-        tile_x,
-        tile_y,
-    })
-}
-
-/// Computes the exact logical pixel rectangle on a `niri` workspace view where the
-/// borderless `streamtube-pip` overlay should sit to align directly over the TUI video box.
-pub fn compute_niri_overlay_rect(
-    cell: Rect,
-    term_cols: u16,
-    term_rows: u16,
-    term_geom: NiriWindowGeom,
-) -> PixelRect {
-    let px = cell_rect_to_pixels(cell, term_cols, term_rows, term_geom.win_w, term_geom.win_h);
-    PixelRect {
-        x: term_geom.tile_x.unwrap_or(0) + term_geom.offset_x + px.x,
-        y: term_geom.tile_y.unwrap_or(0) + term_geom.offset_y + px.y,
-        width: px.width.max(160),
-        height: px.height.max(90),
-    }
-}
-
-/// Non-blocking `niri` IPC controller that continuously resizes & aligns the borderless
-/// `streamtube-pip` window directly over the TUI's video viewport (like native `--wid`),
-/// shrinking to a compact corner PiP when menus open or the user leaves WatchPage.
-pub struct NiriViewportSync {
-    #[cfg(target_os = "linux")]
-    shared: std::sync::Arc<(
-        parking_lot::Mutex<NiriSyncSlot>,
-        parking_lot::Condvar,
-    )>,
-    #[cfg(target_os = "linux")]
-    last_target: Option<Option<(Rect, u16, u16)>>,
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Default)]
-struct NiriSyncSlot {
-    target: Option<Option<(Rect, u16, u16)>>,
-    dirty: bool,
-    stop: bool,
-}
-
-impl NiriViewportSync {
-    /// Starts the coalesced background `niri msg` worker if `NIRI_SOCKET` is present.
-    pub fn start(window_title: &str, term_window_id: Option<u64>) -> Option<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            if std::env::var_os("NIRI_SOCKET").is_none() {
-                return None;
-            }
-            let shared = std::sync::Arc::new((
-                parking_lot::Mutex::new(NiriSyncSlot::default()),
-                parking_lot::Condvar::new(),
-            ));
-            let bg = std::sync::Arc::clone(&shared);
-            let title = window_title.to_string();
-            let _ = std::thread::Builder::new()
-                .name("niri-viewport-sync".into())
-                .spawn(move || {
-                    let mut pip_id: Option<u64> = None;
-                    let mut last_applied: Option<PixelRect> = None;
-                    loop {
-                        let req = {
-                            let mut guard = bg.0.lock();
-                            while !guard.dirty && !guard.stop {
-                                bg.1.wait(&mut guard);
-                            }
-                            if guard.stop {
-                                break;
-                            }
-                            guard.dirty = false;
-                            guard.target
-                        };
-                        let Some(target) = req else { continue };
-
-                        // Locate streamtube-pip window (poll briefly on first open).
-                        let mut windows_json = String::new();
-                        let attempts = if pip_id.is_none() { 40 } else { 1 };
-                        for i in 0..attempts {
-                            if i > 0 {
-                                std::thread::sleep(std::time::Duration::from_millis(150));
-                            }
-                            let Ok(out) = std::process::Command::new("niri")
-                                .args(["msg", "--json", "windows"])
-                                .output()
-                            else {
-                                break;
-                            };
-                            if !out.status.success() {
-                                continue;
-                            }
-                            windows_json = String::from_utf8_lossy(&out.stdout).into_owned();
-                            if let Some(id) = find_niri_window_id(&windows_json, &title) {
-                                pip_id = Some(id);
-                                break;
-                            }
-                        }
-                        let Some(id) = pip_id else { continue };
-                        let id_s = id.to_string();
-
-                        let desired = match target {
-                            Some((cell, cols, rows)) => {
-                                if let Some(tid) = term_window_id
-                                    && let Some(geom) = parse_niri_window_layout(&windows_json, tid)
-                                {
-                                    compute_niri_overlay_rect(cell, cols, rows, geom)
-                                } else {
-                                    PixelRect {
-                                        x: 24,
-                                        y: 48,
-                                        width: 854,
-                                        height: 480,
-                                    }
-                                }
-                            }
-                            None => {
-                                // Compact bottom-right corner PiP when occluded or browsing lists.
-                                let (ow, oh) = std::process::Command::new("niri")
-                                    .args(["msg", "--json", "focused-output"])
-                                    .output()
-                                    .ok()
-                                    .filter(|o| o.status.success())
-                                    .and_then(|o| {
-                                        parse_niri_output_size(&String::from_utf8_lossy(&o.stdout))
-                                    })
-                                    .unwrap_or((1920, 1080));
-                                PixelRect {
-                                    x: ow.saturating_sub(360 + 24) as i32,
-                                    y: oh.saturating_sub(202 + 48) as i32,
-                                    width: 360,
-                                    height: 202,
-                                }
-                            }
-                        };
-
-                        if last_applied == Some(desired) {
-                            continue;
-                        }
-                        let first_time = last_applied.is_none();
-                        last_applied = Some(desired);
-
-                        let _ = std::process::Command::new("niri")
-                            .args(["msg", "action", "move-window-to-floating", "--id", &id_s])
-                            .output();
-                        let _ = std::process::Command::new("niri")
-                            .args([
-                                "msg",
-                                "action",
-                                "set-window-width",
-                                "--id",
-                                &id_s,
-                                &desired.width.to_string(),
-                            ])
-                            .output();
-                        let _ = std::process::Command::new("niri")
-                            .args([
-                                "msg",
-                                "action",
-                                "set-window-height",
-                                "--id",
-                                &id_s,
-                                &desired.height.to_string(),
-                            ])
-                            .output();
-                        let _ = std::process::Command::new("niri")
-                            .args([
-                                "msg",
-                                "action",
-                                "move-floating-window",
-                                "--id",
-                                &id_s,
-                                "-x",
-                                &desired.x.to_string(),
-                                "-y",
-                                &desired.y.to_string(),
-                            ])
-                            .output();
-
-                        if first_time
-                            && let Some(tid) = term_window_id
-                            && tid != id
-                        {
-                            let _ = std::process::Command::new("niri")
-                                .args([
-                                    "msg",
-                                    "action",
-                                    "focus-window",
-                                    "--id",
-                                    &tid.to_string(),
-                                ])
-                                .output();
-                        }
-                    }
-                });
-            Some(Self {
-                shared,
-                last_target: None,
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (window_title, term_window_id);
-            None
-        }
-    }
-
-    /// Requests aligning the floating `streamtube-pip` window to `rect` inside the terminal,
-    /// or docking it to a compact corner when `rect` is `None`.
-    pub fn sync_bounds(&mut self, rect: Option<Rect>, term_cols: u16, term_rows: u16) {
-        #[cfg(target_os = "linux")]
-        {
-            let next = rect.filter(|r| r.width >= 4 && r.height >= 2).map(|r| (r, term_cols, term_rows));
-            if self.last_target == Some(next) {
-                return;
-            }
-            self.last_target = Some(next);
-            let mut guard = self.shared.0.lock();
-            guard.target = Some(next);
-            guard.dirty = true;
-            self.shared.1.notify_one();
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (rect, term_cols, term_rows);
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for NiriViewportSync {
-    fn drop(&mut self) {
-        let mut guard = self.shared.0.lock();
-        guard.stop = true;
-        self.shared.1.notify_one();
-    }
-}
-
 /// Captures the currently focused `niri` window ID (the user's terminal) right before
-/// creating a PiP window so keyboard focus can be restored automatically afterwards.
+/// creating the right-side video window so keyboard focus returns to the terminal cleanly.
 pub fn capture_wayland_focused_window() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -470,19 +189,17 @@ pub fn capture_wayland_focused_window() -> Option<u64> {
     None
 }
 
-/// Attempts to float, size, corner-position, and restore terminal focus for a PiP window
-/// on `niri`, `Hyprland`, or `Sway` Wayland compositors.
-pub fn try_pin_wayland_pip(window_title: &str, restore_focus_id: Option<u64>) {
+/// Places the 2nd side-by-side video window cleanly on the right on `niri` (tiled 50% column
+/// right next to the terminal) and restores keyboard focus to the host terminal.
+/// On Hyprland, Sway, i3, leftwm, and desktop environments, tiling/geometry already handles it.
+pub fn try_place_side_window_right(window_title: &str, restore_focus_id: Option<u64>) {
     #[cfg(target_os = "linux")]
     {
-        let title = window_title.to_string();
         if std::env::var_os("NIRI_SOCKET").is_some() {
+            let title = window_title.to_string();
             let _ = std::thread::Builder::new()
-                .name("niri-pip-pin".into())
+                .name("niri-side-win".into())
                 .spawn(move || {
-                    const PIP_W: u32 = 480;
-                    const PIP_H: u32 = 270;
-                    // Poll up to ~6 seconds (40 × 150ms) so slow YouTube stream opens are always caught.
                     for _ in 0..40 {
                         std::thread::sleep(std::time::Duration::from_millis(150));
                         let Ok(out) = std::process::Command::new("niri")
@@ -497,56 +214,11 @@ pub fn try_pin_wayland_pip(window_title: &str, restore_focus_id: Option<u64>) {
                         let json = String::from_utf8_lossy(&out.stdout);
                         if let Some(id) = find_niri_window_id(&json, &title) {
                             let id_s = id.to_string();
+                            // Keep tiled as the right-hand companion column (50% width) and
+                            // return keyboard focus to the terminal so TUI controls stay active.
                             let _ = std::process::Command::new("niri")
-                                .args(["msg", "action", "move-window-to-floating", "--id", &id_s])
+                                .args(["msg", "action", "set-window-width", "--id", &id_s, "50%"])
                                 .output();
-                            let _ = std::process::Command::new("niri")
-                                .args([
-                                    "msg",
-                                    "action",
-                                    "set-window-width",
-                                    "--id",
-                                    &id_s,
-                                    &PIP_W.to_string(),
-                                ])
-                                .output();
-                            let _ = std::process::Command::new("niri")
-                                .args([
-                                    "msg",
-                                    "action",
-                                    "set-window-height",
-                                    "--id",
-                                    &id_s,
-                                    &PIP_H.to_string(),
-                                ])
-                                .output();
-
-                            // Position cleanly at the bottom-right corner of the active output.
-                            if let Ok(out_info) = std::process::Command::new("niri")
-                                .args(["msg", "--json", "focused-output"])
-                                .output()
-                                && out_info.status.success()
-                                && let Some((ow, oh)) =
-                                    parse_niri_output_size(&String::from_utf8_lossy(&out_info.stdout))
-                            {
-                                let x = ow.saturating_sub(PIP_W + 24);
-                                let y = oh.saturating_sub(PIP_H + 48);
-                                let _ = std::process::Command::new("niri")
-                                    .args([
-                                        "msg",
-                                        "action",
-                                        "move-floating-window",
-                                        "--id",
-                                        &id_s,
-                                        "-x",
-                                        &x.to_string(),
-                                        "-y",
-                                        &y.to_string(),
-                                    ])
-                                    .output();
-                            }
-
-                            // Immediately return keyboard focus to the host terminal!
                             if let Some(term_id) = restore_focus_id
                                 && term_id != id
                             {
@@ -563,33 +235,6 @@ pub fn try_pin_wayland_pip(window_title: &str, restore_focus_id: Option<u64>) {
                             return;
                         }
                     }
-                });
-        } else if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-            let _ = std::thread::Builder::new()
-                .name("hypr-pip-pin".into())
-                .spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(350));
-                    let _ = std::process::Command::new("hyprctl")
-                        .args(["dispatch", "pin", &format!("class:^{WAYLAND_PIP_APP_ID}$")])
-                        .output();
-                    let _ = std::process::Command::new("hyprctl")
-                        .args(["dispatch", "pin", &format!("title:^{title}$")])
-                        .output();
-                });
-        } else if std::env::var_os("SWAYSOCK").is_some() {
-            let _ = std::thread::Builder::new()
-                .name("sway-pip-pin".into())
-                .spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(350));
-                    let safe = title.replace('"', "");
-                    let _ = std::process::Command::new("swaymsg")
-                        .arg(format!(
-                            "[app_id=\"{WAYLAND_PIP_APP_ID}\"] floating enable, sticky enable"
-                        ))
-                        .output();
-                    let _ = std::process::Command::new("swaymsg")
-                        .arg(format!("[title=\"{safe}\"] floating enable, sticky enable"))
-                        .output();
                 });
         }
     }
@@ -1085,12 +730,29 @@ mod linux_impl {
     }
 
     impl X11Surface {
+        pub(super) fn has_focused_x11_window() -> bool {
+            let Ok((conn, _)) = RustConnection::connect(None) else {
+                return false;
+            };
+            conn.get_input_focus()
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|r| r.focus > 1)
+        }
+
         pub(super) fn create() -> Result<Self> {
+            let (conn, screen_num) = RustConnection::connect(None).context("connect X11")?;
             let parent = std::env::var("WINDOWID")
                 .ok()
                 .and_then(|s| parse_window_id(&s))
-                .ok_or_else(|| anyhow!("WINDOWID environment variable is not set"))?;
-            let (conn, screen_num) = RustConnection::connect(None).context("connect X11")?;
+                .or_else(|| {
+                    conn.get_input_focus()
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .map(|r| r.focus)
+                        .filter(|&w| w > 1)
+                })
+                .ok_or_else(|| anyhow!("no X11 terminal window ID found"))?;
             let screen = &conn.setup().roots[screen_num];
             let child = conn.generate_id()?;
             let aux = CreateWindowAux::new()
@@ -1229,45 +891,22 @@ mod tests {
     }
 
     #[test]
-    fn finds_niri_pip_window_id_from_json() {
+    fn finds_niri_side_window_id_from_json() {
         let sample = r#"[
             {"id": 11, "title": "Alacritty", "app_id": "Alacritty"},
-            {"id": 42, "title": "No file - mpv", "app_id": "streamtube-pip"}
+            {"id": 42, "title": "No file - mpv", "app_id": "streamtube-video"}
         ]"#;
-        // Matches immediately by app_id even before mpv updates its window title!
         assert_eq!(
-            find_niri_window_id(sample, "StreamTube PiP — Rust 2024"),
+            find_niri_window_id(sample, "StreamTube Video — Rust 2024"),
             Some(42)
         );
-        let by_title = r#"[{"id": 99, "title": "StreamTube PiP — Demo", "app_id": "mpv"}]"#;
+        let by_title = r#"[{"id": 99, "title": "StreamTube Video — Demo", "app_id": "mpv"}]"#;
         assert_eq!(find_niri_window_id(by_title, "Other"), Some(99));
-        assert_eq!(find_niri_window_id("[]", "StreamTube PiP"), None);
+        assert_eq!(find_niri_window_id("[]", "StreamTube Video"), None);
 
-        assert_eq!(parse_niri_focused_window_id(r#"{"id": 11, "app_id": "Alacritty"}"#), Some(11));
         assert_eq!(
-            parse_niri_output_size(r#"{"name": "DP-1", "logical": {"width": 1920, "height": 1080}}"#),
-            Some((1920, 1080))
-        );
-
-        let with_layout = r#"[{
-            "id": 11,
-            "app_id": "Alacritty",
-            "layout": {
-                "window_size": [1200, 680],
-                "window_offset_in_tile": [2.0, 2.0],
-                "tile_pos_in_workspace_view": [100.0, 40.0]
-            }
-        }]"#;
-        let geom = parse_niri_window_layout(with_layout, 11).unwrap();
-        let ov = compute_niri_overlay_rect(Rect::new(2, 2, 72, 20), 120, 34, geom);
-        assert_eq!(
-            ov,
-            PixelRect {
-                x: 100 + 2 + 20,
-                y: 40 + 2 + 40,
-                width: 720,
-                height: 400
-            }
+            parse_niri_focused_window_id(r#"{"id": 11, "app_id": "Alacritty"}"#),
+            Some(11)
         );
     }
 }

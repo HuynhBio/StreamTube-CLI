@@ -49,8 +49,9 @@ impl SidebarMode {
     }
 }
 
-/// View model for rendering the 1-row minimal terminal header bar.
+/// View model for rendering the 1-row minimal terminal header bar per `stube_antigravity_spec.md`.
 pub struct TopBarView<'a> {
+    pub active_page_num: u8,
     pub route_title: &'a str,
     pub search_query: &'a str,
     pub search_focused: bool,
@@ -59,9 +60,12 @@ pub struct TopBarView<'a> {
     pub loading: bool,
     pub active_downloads: usize,
     pub offline: bool,
+    pub video_mode_label: &'a str,
+    pub profile_name: &'a str,
 }
 
-/// Renders the minimal 1-row terminal header bar (brand + breadcrumb, inline search, concise status badges).
+/// Renders the minimal 1-row terminal header bar:
+/// `[s]` sidebar toggle | `[1]Explore [2]Playing [3]Shorts [4]Offline [5]Settings` | inline `/` search | `[v:<Mode>] [Online/Offline] [Profile]`.
 pub fn render_top_bar(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -78,13 +82,13 @@ pub fn render_top_bar(
     frame.render_widget(Block::default().style(bar_style), area);
 
     let y = area.y;
-    let compact = area.width < 92;
+    let compact = area.width < 110;
 
-    // ── Right badges: [🕵 Incog] [⬇ N] [Offline] [: Cmd] [?] ──
+    // ── Right badges: [🕵] [⬇ N] [v:<Mode>] [Online/Offline] [👤 Profile] ──
     let mut right_items: Vec<(String, Style, Option<HitAction>)> = Vec::new();
     if incog {
         right_items.push((
-            " [🕵 Incog]".into(),
+            " [🕵]".into(),
             Style::default()
                 .fg(theme.incognito)
                 .bg(bar_bg)
@@ -94,33 +98,45 @@ pub fn render_top_bar(
     }
     if view.active_downloads > 0 {
         right_items.push((
-            format!(" [⬇ {}]", view.active_downloads),
+            format!(" [⬇{}]", view.active_downloads),
             Style::default().fg(theme.link).bg(bar_bg),
             None,
         ));
     }
+    right_items.push((
+        format!(" [v:{}]", view.video_mode_label),
+        Style::default().fg(theme.link).bg(bar_bg),
+        None,
+    ));
     if view.offline {
         right_items.push((
-            " [Offline]".into(),
+            " Offline".into(),
             Style::default()
                 .fg(theme.error)
                 .bg(bar_bg)
                 .add_modifier(Modifier::BOLD),
             None,
         ));
-    }
-    if !compact {
+    } else if !compact {
         right_items.push((
-            " [: Cmd]".into(),
+            " Online".into(),
+            Style::default().fg(theme.offline_badge).bg(bar_bg),
+            None,
+        ));
+    }
+    if !compact && !view.profile_name.is_empty() {
+        right_items.push((
+            format!(" 👤{} ", fit_text(view.profile_name, 10)),
+            Style::default().fg(theme.text2).bg(bar_bg),
+            None,
+        ));
+    } else {
+        right_items.push((
+            " ".into(),
             Style::default().fg(theme.text2).bg(bar_bg),
             None,
         ));
     }
-    right_items.push((
-        " [?] ".into(),
-        Style::default().fg(theme.text2).bg(bar_bg),
-        Some(HitAction::ToggleHelp),
-    ));
 
     let mut rx = area.x + area.width;
     for (label, style, action) in right_items.into_iter().rev() {
@@ -137,43 +153,70 @@ pub fn render_top_bar(
     }
     let right_edge = rx;
 
-    // ── Left: ▶ StreamTube ▸ <Route> ◌ ──
-    let brand_text = if compact { " ▶ ST " } else { " ▶ StreamTube " };
-    let brand_w = UnicodeWidthStr::width(brand_text) as u16;
-    let brand_rect = Rect::new(area.x, y, brand_w.min(right_edge.saturating_sub(area.x)), 1);
-    frame.render_widget(
-        Paragraph::new(brand_text).style(
-            Style::default()
-                .fg(if incog { theme.incognito } else { theme.accent })
-                .bg(bar_bg)
-                .add_modifier(Modifier::BOLD),
-        ),
-        brand_rect,
-    );
-    hits.push(brand_rect, HitAction::BrandHome);
-
-    let mut x = brand_rect.x + brand_rect.width;
-    let spin = if view.loading { " ◌" } else { "" };
-    let crumb_raw = format!("▸ {}{spin} ", view.route_title);
-    let max_crumb = right_edge.saturating_sub(x).min(if compact { 18 } else { 30 });
-    if max_crumb >= 4 {
-        let crumb_str = fit_text(&crumb_raw, max_crumb as usize);
-        let cw = UnicodeWidthStr::width(crumb_str.as_str()) as u16;
+    // ── Left: [s] sidebar toggle + [1]..[5] quick tabs ──
+    let mut x = area.x;
+    let s_lbl = " [s] ";
+    let sw = UnicodeWidthStr::width(s_lbl) as u16;
+    if x + sw <= right_edge {
+        let s_rect = Rect::new(x, y, sw, 1);
         frame.render_widget(
-            Paragraph::new(crumb_str).style(
+            Paragraph::new(s_lbl).style(
                 Style::default()
-                    .fg(theme.text)
+                    .fg(if incog { theme.incognito } else { theme.accent })
                     .bg(bar_bg)
                     .add_modifier(Modifier::BOLD),
             ),
-            Rect::new(x, y, cw.min(max_crumb), 1),
+            s_rect,
         );
-        x += cw.min(max_crumb);
+        hits.push(s_rect, HitAction::ToggleSidebar);
+        x += sw;
+    }
+
+    let tabs: [(u8, &str, &str, Route); 5] = [
+        (1, "1:Explore", "1", Route::Home),
+        (2, "2:Playing", "2", Route::Home),
+        (3, "3:Shorts", "3", Route::Shorts(None)),
+        (4, "4:Offline", "4", Route::Offline),
+        (5, "5:Settings", "5", Route::Settings),
+    ];
+    for (num, long_lbl, short_lbl, route) in tabs {
+        let is_act = view.active_page_num == num;
+        let text = if compact {
+            format!("[{short_lbl}]")
+        } else {
+            format!(" {long_lbl} ")
+        };
+        let w = UnicodeWidthStr::width(text.as_str()) as u16;
+        if x + w > right_edge {
+            break;
+        }
+        let style = if is_act {
+            Style::default()
+                .fg(theme.accent_fg)
+                .bg(if incog { theme.incognito } else { theme.accent })
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text2).bg(bar_bg)
+        };
+        let rect = Rect::new(x, y, w, 1);
+        frame.render_widget(Paragraph::new(text).style(style), rect);
+        if num != 2 {
+            hits.push(rect, HitAction::SidebarRoute(route));
+        }
+        x += w;
+    }
+
+    if view.loading && x + 2 <= right_edge {
+        frame.render_widget(
+            Paragraph::new(" ◌").style(Style::default().fg(theme.link).bg(bar_bg)),
+            Rect::new(x, y, 2, 1),
+        );
+        x += 2;
     }
 
     // ── Center/Remaining: Compact inline search prompt ──
     let avail_search = right_edge.saturating_sub(x + 1);
-    if avail_search < 10 {
+    if avail_search < 8 {
         return Rect::new(area.x, y, area.width, 1);
     }
     let search_rect = Rect::new(x + 1, y, avail_search, 1);
@@ -182,7 +225,7 @@ pub fn render_top_bar(
     } else {
         bar_bg
     };
-    let inner_cols = search_rect.width.saturating_sub(4) as usize;
+    let inner_cols = search_rect.width.saturating_sub(3) as usize;
     let (prefix, text, style) = if view.search_focused {
         (
             "/ ",
@@ -201,7 +244,7 @@ pub fn render_top_bar(
     } else {
         (
             "/ ",
-            fit_text(t("Search or paste YouTube URL..."), inner_cols),
+            fit_text(view.route_title, inner_cols),
             Style::default().fg(theme.text3).bg(search_bg),
         )
     };

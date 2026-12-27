@@ -8,10 +8,10 @@ use super::output::{
 use super::player::{PlayMode, PlayOptions, QueueEntry, run_queue};
 use super::{
     AuthAction, AuthArgs, CastArgs, ChannelArgs, ChannelTabArg, Cli, Command, ConfigAction,
-    ConfigArgs, DownloadArgs, ExportArgs, ExportKind, ImportArgs, ImportFormat, ListenArgs,
-    MusicIdArgs, OfflineAction, OfflineArgs, PlaylistArgs, ProfileAction, SearchArgs, SearchDate,
-    SearchDuration, SearchKind, SearchSort, ShortsArgs, SubsAction, SubsArgs, TranscriptFormat,
-    TranslateArgs, WatchArgs,
+    ConfigArgs, DownloadArgs, ExportArgs, ExportKind, ImportArgs, ImportFormat, InfoArgs,
+    ListenArgs, MusicIdArgs, OfflineAction, OfflineArgs, PlaylistArgs, ProfileAction, SearchArgs,
+    SearchDate, SearchDuration, SearchKind, SearchSort, ShortsArgs, SubsAction, SubsArgs,
+    TranscriptFormat, TranslateArgs, WatchArgs,
 };
 use crate::core::ai_detect;
 use crate::core::api::innertube::{self, ResolvedUrl, SearchFilter};
@@ -44,6 +44,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
 
     match cli.command {
         Some(Command::Search(args)) => cmd_search(args, out),
+        Some(Command::Info(args)) => cmd_info(args, out),
         Some(Command::Watch(args)) => cmd_watch(args, out),
         Some(Command::Listen(args)) => cmd_listen(args, out),
         Some(Command::Shorts(args)) => cmd_shorts(args, out),
@@ -71,6 +72,115 @@ pub fn dispatch(cli: Cli) -> Result<()> {
             }
         }
     }
+}
+
+/// `stube info <URL_OR_ID> [--json]` — inspects full video metadata, streams, captions,
+/// SponsorBlock segments, Return YouTube Dislike count, and DeArrow title.
+fn cmd_info(args: InfoArgs, out: OutputConfig) -> Result<()> {
+    let (id, _, _) = resolve_video_id(&args.target)?;
+    let s = store::settings_snapshot();
+    let stream_info = streams::get_streams(&id)?;
+    let watch = innertube::watch_next(&id, None).ok();
+    let segments = if s.sponsorblock {
+        let cats: Vec<String> = s
+            .sb_actions
+            .iter()
+            .filter(|(_, act)| act.as_str() != "off")
+            .map(|(cat, _)| cat.clone())
+            .collect();
+        crate::core::api::services::sponsor_segments(&id, &s.sponsorblock_server, &cats)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let dislikes = if s.ryd {
+        crate::core::api::services::ryd_votes(&id)
+            .ok()
+            .map(|v| v.dislikes)
+    } else {
+        None
+    };
+    let dearrow = if s.dearrow_titles {
+        crate::core::api::services::dearrow_branding(&id)
+    } else {
+        None
+    };
+    let mut qualities: Vec<u32> = stream_info
+        .video
+        .iter()
+        .chain(stream_info.muxed.iter())
+        .filter(|f| f.height > 0)
+        .map(|f| f.height)
+        .collect();
+    qualities.sort_unstable();
+    qualities.dedup();
+
+    if out.json {
+        let segs_json: Vec<Value> = segments
+            .iter()
+            .map(|seg| {
+                sjson!({
+                    "category": seg.category,
+                    "action": seg.action,
+                    "start": seg.start,
+                    "end": seg.end,
+                    "uuid": seg.uuid,
+                })
+            })
+            .collect();
+        let caps_json: Vec<Value> = stream_info
+            .captions
+            .iter()
+            .map(|c| {
+                sjson!({
+                    "lang": c.lang,
+                    "name": c.name,
+                    "auto": c.auto,
+                })
+            })
+            .collect();
+        let obj = sjson!({
+            "id": id,
+            "title": stream_info.title,
+            "dearrow_title": dearrow.as_ref().and_then(|d| d.title.as_deref()),
+            "author": stream_info.author,
+            "length_secs": stream_info.length_secs,
+            "is_live": stream_info.is_live,
+            "qualities": qualities,
+            "captions": caps_json,
+            "dislikes": dislikes,
+            "sponsorblock": segs_json,
+            "chapters": watch.as_ref().map(|w| w.chapters.len()).unwrap_or(0),
+            "offline": offline::info_for(&id).is_some(),
+        });
+        return out.print_json(&obj);
+    }
+
+    println!("ID:          {id}");
+    println!("Title:       {}", stream_info.title);
+    if let Some(t) = dearrow.as_ref().and_then(|d| d.title.as_deref()) {
+        println!("DeArrow:     {t}");
+    }
+    println!("Channel:     {}", stream_info.author);
+    println!("Duration:    {}s{}", stream_info.length_secs, if stream_info.is_live { " (LIVE)" } else { "" });
+    println!(
+        "Qualities:   {}",
+        qualities
+            .iter()
+            .map(|q| format!("{q}p"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if let Some(d) = dislikes {
+        println!("Dislikes:    {d} (RYD)");
+    }
+    println!("SponsorBlock: {} segments", segments.len());
+    println!("Captions:    {} tracks", stream_info.captions.len());
+    println!(
+        "Offline:     {}",
+        if offline::info_for(&id).is_some() { "Saved" } else { "No" }
+    );
+    Ok(())
 }
 
 /// Resolves a YouTube URL, bare 11-char video ID, channel ID, or playlist ID.

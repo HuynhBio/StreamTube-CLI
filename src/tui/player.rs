@@ -16,8 +16,8 @@
 use super::image_pool::{ImageProtocol, detect_protocol_from_env};
 use super::sextant::{BlockMode, CellGrid};
 use super::video_embed::{
-    EmbedSupport, EmbeddedSurface, NiriViewportSync, WAYLAND_PIP_APP_ID,
-    capture_wayland_focused_window, detect_embed_support, try_pin_wayland_pip,
+    EmbedSupport, EmbeddedSurface, WAYLAND_PIP_APP_ID, capture_wayland_focused_window,
+    detect_embed_support, try_place_side_window_right,
 };
 use crate::core::api::music_id;
 use crate::core::api::services::{self, Segment};
@@ -77,7 +77,7 @@ impl RenderMode {
         match self {
             Self::Auto => "Auto",
             Self::EmbeddedWid => "WID 4K",
-            Self::PipWindow => "PiP",
+            Self::PipWindow => "Side Win",
             Self::InlineTerminal => "Inline",
             Self::AudioOnly => "Audio",
         }
@@ -234,7 +234,6 @@ pub struct PlayerSession {
     last_inline_size: (u16, u16),
     last_inline_serial: u64,
     embed: Option<EmbeddedSurface>,
-    niri_sync: Option<NiriViewportSync>,
     // Live mpv handle
     mpv: Option<Arc<Mpv>>,
     // Recovery & background grace tracking
@@ -363,7 +362,6 @@ impl PlayerSession {
             last_inline_size: (0, 0),
             last_inline_serial: 0,
             embed: None,
-            niri_sync: None,
             mpv: None,
             load_serial: 0,
             recover_attempts: 0,
@@ -727,20 +725,8 @@ impl PlayerSession {
         self.active_mode
     }
 
-    /// Synchronizes the native `--wid` overlay (Windows/X11) or `niri` floating viewport overlay
-    /// with the exact TUI video rectangle.
+    /// Synchronizes the native `--wid` overlay (Windows/X11) with the exact TUI video rectangle.
     pub fn sync_embed_bounds(&mut self, rect: Option<Rect>, term_cols: u16, term_rows: u16) {
-        if self.active_mode == RenderMode::PipWindow {
-            if let Some(niri) = &mut self.niri_sync {
-                let target = if self.is_foreground && self.mpv.is_some() {
-                    rect
-                } else {
-                    None
-                };
-                niri.sync_bounds(target, term_cols, term_rows);
-            }
-            return;
-        }
         if self.active_mode != RenderMode::EmbeddedWid {
             if let Some(embed) = &mut self.embed {
                 embed.set_visible(false);
@@ -1559,6 +1545,27 @@ impl PlayerSession {
         }
     }
 
+    /// Votes up (`+`) or down (`-`) on the most recently skipped SponsorBlock segment.
+    pub fn vote_last_sponsor(&self, up: bool) -> bool {
+        let Some((seg, _)) = &self.last_skipped else {
+            return false;
+        };
+        let s = store::settings_snapshot();
+        let server = s.sponsorblock_server.clone();
+        let uid = if s.sb_user_id.is_empty() {
+            let new_id = services::new_sb_user_id();
+            store::update_settings(|st| st.sb_user_id = new_id.clone());
+            new_id
+        } else {
+            s.sb_user_id.clone()
+        };
+        let uuid = seg.uuid.clone();
+        std::thread::spawn(move || {
+            let _ = services::sponsor_vote(&server, &uuid, &uid, up);
+        });
+        true
+    }
+
     /// Reverses the most recent SponsorBlock auto-skip and exempts that segment from re-skipping.
     pub fn unskip_last(&mut self) -> bool {
         let Some((seg, from_time)) = self.last_skipped.take() else {
@@ -1670,8 +1677,8 @@ impl PlayerSession {
         let title_str = self
             .video
             .as_ref()
-            .map(|v| format!("StreamTube PiP — {}", v.title))
-            .unwrap_or_else(|| "StreamTube PiP".to_string());
+            .map(|v| format!("StreamTube Video — {}", v.title))
+            .unwrap_or_else(|| "StreamTube Video".to_string());
 
         let emit_ev = move |ev: MpvEvent| {
             events::emit(AppEvent::Mpv {
@@ -1707,58 +1714,31 @@ impl PlayerSession {
                 )
             }
             RenderMode::PipWindow => {
+                // Opens a 2nd side-by-side companion window on the right half of the screen:
+                // - On tiling WMs (niri, Hyprland, Sway, i3, leftwm): tiles naturally right next
+                //   to the terminal (50/50 split) without floating hacks.
+                // - On desktop environments (GNOME, KDE, XFCE, Windows): opens cleanly on the
+                //   right half (`50%x90%+100%+50%`) with normal borders & OSC controls.
                 let prev_focus = capture_wayland_focused_window();
-                let is_niri = std::env::var_os("NIRI_SOCKET").is_some();
-                let mpv_res = if is_niri {
-                    Mpv::new_native(
-                        &[
-                            ("vo", "gpu,wlshm,x11"),
-                            ("hwdec", hwdec),
-                            ("border", "no"),
-                            ("ontop", "yes"),
-                            ("force-window", "immediate"),
-                            ("auto-window-resize", "no"),
-                            ("keepaspect-window", "no"),
-                            ("autofit", "480x270"),
-                            ("wayland-app-id", WAYLAND_PIP_APP_ID),
-                            ("title", &title_str),
-                            ("keep-open", "no"),
-                            ("osc", "no"),
-                            ("input-default-bindings", "no"),
-                            ("input-vo-keyboard", "no"),
-                            ("ytdl", "no"),
-                        ],
-                        emit_ev,
-                    )
-                } else {
-                    // Standard Desktop Environments (GNOME, KDE, XFCE, Cinnamon, Windows):
-                    // use `force-window=yes` (avoids 0×0 surface on GNOME Mutter), `vo=gpu,wlshm,x11`
-                    // fallback chain, and keep window border + OSC so the PiP window is visible,
-                    // draggable, and resizable on every DE.
-                    Mpv::new_native(
-                        &[
-                            ("vo", "gpu,wlshm,x11"),
-                            ("hwdec", hwdec),
-                            ("border", "yes"),
-                            ("ontop", "yes"),
-                            ("force-window", "yes"),
-                            ("autofit", "640x360"),
-                            ("geometry", "100%-24:100%-48"),
-                            ("wayland-app-id", WAYLAND_PIP_APP_ID),
-                            ("title", &title_str),
-                            ("keep-open", "no"),
-                            ("osc", "yes"),
-                            ("ytdl", "no"),
-                        ],
-                        emit_ev,
-                    )
-                };
+                let mpv_res = Mpv::new_native(
+                    &[
+                        ("vo", "gpu,wlshm,x11"),
+                        ("hwdec", hwdec),
+                        ("border", "yes"),
+                        ("ontop", "no"),
+                        ("force-window", "yes"),
+                        ("autofit", "50%x90%"),
+                        ("geometry", "50%x90%+100%+50%"),
+                        ("wayland-app-id", WAYLAND_PIP_APP_ID),
+                        ("title", &title_str),
+                        ("keep-open", "no"),
+                        ("osc", "yes"),
+                        ("ytdl", "no"),
+                    ],
+                    emit_ev,
+                );
                 if mpv_res.is_ok() {
-                    if let Some(sync) = NiriViewportSync::start(&title_str, prev_focus) {
-                        self.niri_sync = Some(sync);
-                    } else {
-                        try_pin_wayland_pip(&title_str, prev_focus);
-                    }
+                    try_place_side_window_right(&title_str, prev_focus);
                 }
                 mpv_res
             }
@@ -1796,7 +1776,6 @@ impl PlayerSession {
                 // Graceful fallback to software InlineTerminal (`vo=libmpv`) if GPU/window VO fails
                 // on a Linux DE or VM without compatible OpenGL/Vulkan context.
                 self.embed = None;
-                self.niri_sync = None;
                 self.active_mode = RenderMode::InlineTerminal;
                 self.ensure_mpv()
             }
@@ -2045,6 +2024,15 @@ impl PlayerSession {
                         self.paused = p;
                         self.sync_os_media();
                     }
+                    ("volume", PropValue::Double(v)) if v.is_finite() => {
+                        self.volume = v.clamp(0.0, 200.0);
+                    }
+                    ("mute", PropValue::Flag(m)) => {
+                        self.muted = m;
+                    }
+                    ("speed", PropValue::Double(sp)) if sp.is_finite() && sp > 0.0 => {
+                        self.speed = sp;
+                    }
                     ("paused-for-cache", PropValue::Flag(b)) => {
                         self.buffering = b;
                     }
@@ -2191,7 +2179,6 @@ impl PlayerSession {
         }
         let old_mpv = self.mpv.take();
         let old_embed = self.embed.take();
-        self.niri_sync = None;
         self.inline_grid = None;
         self.latest_kitty_frame = None;
         self.last_inline_size = (0, 0);
@@ -2557,6 +2544,19 @@ mod tests {
         sess.clear_ab();
         assert_eq!(sess.ab_a, None);
         assert_eq!(sess.ab_b, None);
+    }
+
+    #[test]
+    fn two_way_mpv_props_sync_volume_mute_speed_and_pause() {
+        let mut sess = PlayerSession::new(1, false);
+        assert!(sess.handle_mpv_event(MpvEvent::Prop("volume", PropValue::Double(65.0)), false));
+        assert!((sess.volume - 65.0).abs() < 1e-6);
+        assert!(sess.handle_mpv_event(MpvEvent::Prop("mute", PropValue::Flag(true)), false));
+        assert!(sess.muted);
+        assert!(sess.handle_mpv_event(MpvEvent::Prop("speed", PropValue::Double(1.5)), false));
+        assert!((sess.speed - 1.5).abs() < 1e-6);
+        assert!(sess.handle_mpv_event(MpvEvent::Prop("pause", PropValue::Flag(true)), false));
+        assert!(sess.paused);
     }
 
     #[test]

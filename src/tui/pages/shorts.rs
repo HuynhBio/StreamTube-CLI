@@ -254,7 +254,15 @@ pub fn render_shorts_page(
         ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(ambient_col))
-        .style(Style::default().bg(Color::Rgb(0, 0, 0)));
+        .style(
+            if sess.active_mode == RenderMode::InlineTerminal
+                && images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty
+            {
+                Style::default().bg(Color::Reset)
+            } else {
+                Style::default().bg(Color::Rgb(0, 0, 0))
+            },
+        );
     let inner = block.inner(portrait);
     frame.render_widget(block, portrait);
 
@@ -288,18 +296,55 @@ pub fn render_shorts_page(
                 );
             }
             RenderMode::InlineTerminal => {
-                sess.update_inline_frame(inner.width, inner.height, block_mode);
-                if let Some(grid) = &sess.inline_grid {
-                    frame.render_widget(grid, inner);
-                } else if let Some(cur) = state.current() {
-                    images.render_url(
-                        &cur.thumbnail,
-                        frame,
-                        inner,
-                        Style::default().bg(Color::Rgb(0, 0, 0)),
+                if images.protocol() == crate::tui::image_pool::ImageProtocol::Kitty {
+                    let sub_lines = sess.bilingual_subtitle_lines();
+                    let sub_h = if sub_lines.is_empty() || inner.height < 6 {
+                        0
+                    } else {
+                        (sub_lines.len() as u16).min(2)
+                    };
+                    let vid_rect = Rect::new(
+                        inner.x,
+                        inner.y,
+                        inner.width,
+                        inner.height.saturating_sub(sub_h).max(2),
                     );
+                    let (cw, ch) = images.font_size();
+                    sess.update_inline_frame_kitty(vid_rect.width, vid_rect.height, cw, ch);
+                    embed_rect = Some(vid_rect);
+                    if sess.latest_kitty_frame.is_none()
+                        && let Some(cur) = state.current()
+                    {
+                        images.render_url(
+                            &cur.thumbnail,
+                            frame,
+                            vid_rect,
+                            Style::default().bg(Color::Rgb(0, 0, 0)),
+                        );
+                    }
+                    if sub_h > 0 {
+                        let sub_rect = Rect::new(
+                            inner.x,
+                            vid_rect.y + vid_rect.height,
+                            inner.width,
+                            sub_h,
+                        );
+                        render_bilingual_subtitle_overlay(frame, sub_rect, sess, theme);
+                    }
+                } else {
+                    sess.update_inline_frame(inner.width, inner.height, block_mode);
+                    if let Some(grid) = &sess.inline_grid {
+                        frame.render_widget(grid, inner);
+                    } else if let Some(cur) = state.current() {
+                        images.render_url(
+                            &cur.thumbnail,
+                            frame,
+                            inner,
+                            Style::default().bg(Color::Rgb(0, 0, 0)),
+                        );
+                    }
+                    render_bilingual_subtitle_overlay(frame, inner, sess, theme);
                 }
-                render_bilingual_subtitle_overlay(frame, inner, sess, theme);
             }
             RenderMode::PipWindow | RenderMode::AudioOnly | RenderMode::Auto => {
                 if let Some(cur) = state.current() {

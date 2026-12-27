@@ -47,7 +47,35 @@ impl TuiApp {
         let net_offline = offline::is_network_offline();
 
         let tab_ref = &self.tabs[self.active_tab];
+        let active_page_num: u8 = match &tab_ref.page {
+            PageState::Watch(_) => 2,
+            PageState::Shorts(_) => 3,
+            PageState::Offline(_) | PageState::Downloads(_) => 4,
+            PageState::Settings(_) => 5,
+            _ => 1,
+        };
+        let video_mode_label = match self.players.active_session() {
+            Some(s)
+                if s.active_mode == RenderMode::InlineTerminal
+                    && self.images.protocol() == ImageProtocol::Kitty =>
+            {
+                "Kitty HD"
+            }
+            Some(s) => s.active_mode.label(),
+            None => "Auto",
+        };
+        let profile_name = store::kv_get("active_profile")
+            .and_then(|raw| raw.parse::<i64>().ok())
+            .and_then(|pid| {
+                store::profiles()
+                    .into_iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.name)
+            })
+            .or_else(|| store::profiles().into_iter().next().map(|p| p.name))
+            .unwrap_or_else(|| "Default".to_string());
         let top_view = TopBarView {
+            active_page_num,
             route_title: &tab_ref.title,
             search_query: &self.search_query,
             search_focused: self.focus == FocusArea::Search,
@@ -56,6 +84,8 @@ impl TuiApp {
             loading: tab_ref.is_loading(),
             active_downloads,
             offline: net_offline,
+            video_mode_label,
+            profile_name: &profile_name,
         };
         let search_rect = render_top_bar(frame, top_area, &top_view, &self.theme, &mut self.hits);
 

@@ -15,7 +15,7 @@
   1. **Chế độ A — Nhúng `libmpv --wid` Khớp Tọa Độ Ô Terminal (4K60 HDR)**:
      - Trên **Windows**: cửa sổ GPU không viền với `WS_EX_NOACTIVATE` chạy trên luồng Win32 message-pump riêng (không treo khi phóng to/thu nhỏ cửa sổ), giữ 100% tiêu điểm phím cho TUI.
      - Trên **Linux X11 (`i3`, `leftwm`, `bspwm`, `dwm`, `awesomewm`, ...)**: tạo *child window* gắn trực tiếp vào `$WINDOWID` — không bị Tiling WM chia tile, tự ẩn/hiện theo workspace.
-  2. **Chế độ B — Cửa sổ nổi PiP Không Viền (tối ưu cho Wayland `niri` / `Hyprland` / `Sway` & đa màn hình)**: đồng bộ phím tắt 2 chiều tức thì + tự động float/ghim qua `niri msg` / `hyprctl` / `swaymsg`.
+  2. **Chế độ B — Cửa Sổ Phụ Bên Phải (`Side Win`, 4K60 GPU)**: mở 1 cửa sổ `mpv` thứ 2 nằm ngay bên phải terminal (chia đôi 50/50 tự nhiên trên `niri` / `Hyprland` / `Sway` / `i3` / `leftwm`, hoặc nửa phải màn hình trên GNOME / KDE / XFCE / Windows) kèm đồng bộ phím tắt 2 chiều tức thì.
   3. **Chế độ C — Video Nội Tuyến Thuần Terminal**:
      - **Kitty Graphics Protocol HD (`/dev/shm` `t=s`)** trên **Kitty**, **Ghostty**, **WezTerm**: phát video pixel thật khớp 100% tọa độ ô terminal ngay cả trên Wayland thuần (`niri`, `Hyprland`, `Sway`) mà không cần `--wid`!
      - Tự động fallback sang **Unicode 13 Sextant (`2×3`) 24-bit TrueColor** (nét gấp 3 lần Half-block — tối ưu cho Alacritty & SSH).
@@ -120,15 +120,12 @@ Các phím tắt đều có thể tùy chỉnh trong **Cài đặt → Shortcuts
 
 #### Hỗ trợ Wayland (`niri` / `Hyprland` / `Sway`)
 - **Video nhúng HD trong ô Terminal (Kitty Graphics SHM)**: Trên **Kitty**, **Ghostty**, **WezTerm**, nhấn `v` chọn chế độ `Inline (Kitty HD)` để phát video pixel thật qua `/dev/shm` khớp 100% tọa độ ô terminal mà không cần X11 `--wid`.
-- **Cửa sổ nổi PiP 4K60 trên `niri`**: Tự động gọi `niri msg` khi có `NIRI_SOCKET`. Để ghim góc cố định và không cướp focus bàn phím, thêm vào `~/.config/niri/config.kdl`:
+- **Cửa sổ phụ bên phải 4K60 trên `niri`**: Tự động mở thành cột tiled 50% ngay bên phải terminal và trả focus bàn phím về terminal qua `niri msg`. Có thể tùy chọn thêm rule vào `~/.config/niri/config.kdl`:
   ```kdl
   window-rule {
-      match app-id="^streamtube-pip$"
-      open-floating true
+      match app-id="^streamtube-video$"
       open-focused false
-      default-column-width { fixed 480; }
-      default-window-height { fixed 270; }
-      default-floating-position x=24 y=48 relative-to="bottom-right"
+      default-column-width { proportion 0.5; }
   }
   ```
 

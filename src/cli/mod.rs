@@ -58,6 +58,9 @@ pub enum Command {
     #[command(visible_alias = "s")]
     Search(SearchArgs),
 
+    /// Inspect video metadata, formats, captions, SponsorBlock, RYD, and DeArrow
+    Info(InfoArgs),
+
     /// Play a video, livestream, or playlist directly
     #[command(visible_alias = "w", visible_alias = "play")]
     Watch(WatchArgs),
@@ -210,6 +213,12 @@ pub struct SearchArgs {
     /// Immediately listen (audio-only) to the first matching video
     #[arg(long)]
     pub listen: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct InfoArgs {
+    /// YouTube video URL or 11-character video ID
+    pub target: String,
 }
 
 #[derive(Args, Debug)]
@@ -469,7 +478,7 @@ pub struct DownloadArgs {
     pub audio_langs: Vec<String>,
 
     /// Export transcript/subtitles instead of media (txt, srt, vtt)
-    #[arg(long, value_enum)]
+    #[arg(long, alias = "subs", value_enum)]
     pub transcript: Option<TranscriptFormat>,
 
     /// Caption language code for --transcript (e.g. vi, en, original)
@@ -818,6 +827,28 @@ mod tests {
 
         let exp = Cli::try_parse_from(["stube", "export", "subs.csv", "--kind", "subscriptions"]).unwrap();
         assert!(matches!(exp.command, Some(Command::Export(ExportArgs { kind: Some(ExportKind::Subscriptions), .. }))));
+
+        let dl = Cli::try_parse_from([
+            "stube",
+            "download",
+            "dQw4w9WgXcQ",
+            "--subs",
+            "srt",
+            "--json",
+        ])
+        .unwrap();
+        assert!(dl.json);
+        assert!(matches!(
+            dl.command,
+            Some(Command::Dl(DownloadArgs {
+                transcript: Some(TranscriptFormat::Srt),
+                ..
+            }))
+        ));
+
+        let info = Cli::try_parse_from(["stube", "info", "dQw4w9WgXcQ", "--json"]).unwrap();
+        assert!(info.json);
+        assert!(matches!(info.command, Some(Command::Info(_))));
 
         let comp = Cli::try_parse_from(["stube", "completions", "powershell"]).unwrap();
         assert!(matches!(comp.command, Some(Command::Completions { shell: Shell::PowerShell })));

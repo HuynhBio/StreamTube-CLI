@@ -15,7 +15,7 @@
   1. **Mode A — Embedded Native `libmpv --wid` (4K60 HDR)**:
      - **Windows**: Borderless GPU overlay (`HWND` + `WS_EX_NOACTIVATE`) on a dedicated Win32 message-pump thread (freeze-free maximize/resize) keeping 100% focus in TUI.
      - **Linux X11 (`i3`, `leftwm`, `bspwm`, `dwm`, `awesomewm`, ...)**: Native `$WINDOWID` child subwindow — never tiled by the WM and automatically follows workspaces.
-  2. **Mode B — Borderless PiP GPU Window**: Always-on-top native `libmpv` window with 2-way TUI shortcut sync + automatic `niri msg` / `hyprctl` / `swaymsg` floating/pin IPC on Wayland.
+  2. **Mode B — Right-Side Companion Window (`Side Win`, 4K60 GPU)**: opens a 2nd `mpv` window right next to the terminal (natural 50/50 tiled split on `niri` / `Hyprland` / `Sway` / `i3` / `leftwm`, or right half of the screen on GNOME / KDE / XFCE / Windows) with 2-way TUI shortcut sync.
   3. **Mode C — Pure Inline Terminal Video**:
      - **Kitty Graphics Protocol HD (`/dev/shm` `t=s`)** on **Kitty**, **Ghostty**, and **WezTerm**: pixel-accurate HD video aligned inside terminal cells even on pure Wayland (`niri`, `Hyprland`, `Sway`) without X11 `--wid`!
      - Automatic fallback to **Unicode 13 Sextant (`2×3`) TrueColor** (3× sharper than Half-block — ideal for Alacritty & SSH).
@@ -120,15 +120,12 @@ All terminal shortcuts are customizable via the live key recorder in **Settings 
 
 #### Wayland Support (`niri` / `Hyprland` / `Sway`)
 - **HD Inline Video inside Terminal Cells (Kitty Graphics SHM)**: On **Kitty**, **Ghostty**, or **WezTerm**, press `v` to select `Inline (Kitty HD)` for pixel-accurate `/dev/shm` video aligned to terminal cells without X11 `--wid`.
-- **4K60 GPU PiP on `niri`**: Automatically floats via `niri msg` when `NIRI_SOCKET` is set. For corner pinning without stealing terminal keyboard focus, add to `~/.config/niri/config.kdl`:
+- **Right-Side 4K60 Companion Window on `niri`**: Opens natively as a 50% tiled column right next to the terminal and restores terminal keyboard focus via `niri msg`. Optional rule in `~/.config/niri/config.kdl`:
   ```kdl
   window-rule {
-      match app-id="^streamtube-pip$"
-      open-floating true
+      match app-id="^streamtube-video$"
       open-focused false
-      default-column-width { fixed 480; }
-      default-window-height { fixed 270; }
-      default-floating-position x=24 y=48 relative-to="bottom-right"
+      default-column-width { proportion 0.5; }
   }
   ```
 

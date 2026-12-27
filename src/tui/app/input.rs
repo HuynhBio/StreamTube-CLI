@@ -67,7 +67,8 @@ impl TuiApp {
             }
 
         // Number keys `1`..`4` trigger actions on the newest actionable toast first;
-        // otherwise `1`..`5` jump directly to primary terminal pages.
+        // otherwise `1`..`5` jump directly to the 5 spec pages:
+        // [1] Explore (Home), [2] Now Playing, [3] Shorts, [4] Offline/Downloads, [5] Settings.
         if ev.modifiers.is_empty()
             && let KeyCode::Char(c @ '1'..='5') = ev.code
         {
@@ -79,17 +80,58 @@ impl TuiApp {
                 return;
             }
             if !matches!(self.active_tab().page, PageState::Watch(_)) {
-                let target = match c {
-                    '1' => Route::Home,
-                    '2' => Route::Subscriptions,
-                    '3' => Route::Library,
-                    '4' => Route::Downloads,
-                    '5' => Route::Settings,
-                    _ => Route::Home,
-                };
-                self.navigate(target);
+                match c {
+                    '1' => self.navigate(Route::Home),
+                    '2' => {
+                        if let Some(vid) = self
+                            .players
+                            .active_session()
+                            .and_then(|s| s.video.as_ref().map(|v| v.id.clone()))
+                        {
+                            self.navigate(Route::Watch {
+                                id: vid,
+                                start: None,
+                                playlist: None,
+                            });
+                        } else {
+                            self.push_toast(
+                                "No active video — select any video and press Enter".into(),
+                                Vec::new(),
+                                Duration::from_secs(2),
+                            );
+                        }
+                    }
+                    '3' => self.navigate(Route::Shorts(None)),
+                    '4' => {
+                        if matches!(self.active_tab().page, PageState::Offline(_)) {
+                            self.navigate(Route::Downloads);
+                        } else {
+                            self.navigate(Route::Offline);
+                        }
+                    }
+                    '5' => self.navigate(Route::Settings),
+                    _ => {}
+                }
                 return;
             }
+        }
+
+        // Spec key `s`: toggle Sidebar (hidden by default) when no text input is active.
+        if ev.modifiers.is_empty()
+            && ev.code == KeyCode::Char('s')
+            && !matches!(self.active_tab().page, PageState::Watch(_))
+        {
+            self.toggle_sidebar();
+            return;
+        }
+
+        // Global `[v]` hot-switch across Video Modes A/B/C/D whenever a video is loaded.
+        if ev.modifiers.is_empty()
+            && ev.code == KeyCode::Char('v')
+            && self.players.active_session().is_some_and(|s| s.has_video())
+        {
+            self.handle_watch_action(WatchAction::CycleRenderMode);
+            return;
         }
 
         // Browse quick keys on any selected video: `a` (Audio-only), `d` (Download).
@@ -630,6 +672,30 @@ impl TuiApp {
                         {
                             self.push_toast(
                                 t("Returned to skipped segment").to_string(),
+                                Vec::new(),
+                                Duration::from_secs(2),
+                            );
+                        }
+                        true
+                    }
+                    KeyCode::Char('+') => {
+                        if let Some(sess) = self.players.active_session()
+                            && sess.vote_last_sponsor(true)
+                        {
+                            self.push_toast(
+                                "👍 Upvoted SponsorBlock segment".into(),
+                                Vec::new(),
+                                Duration::from_secs(2),
+                            );
+                        }
+                        true
+                    }
+                    KeyCode::Char('-') => {
+                        if let Some(sess) = self.players.active_session()
+                            && sess.vote_last_sponsor(false)
+                        {
+                            self.push_toast(
+                                "👎 Downvoted SponsorBlock segment".into(),
                                 Vec::new(),
                                 Duration::from_secs(2),
                             );
