@@ -162,11 +162,27 @@ fn build_mpv_options(mode: PlayMode, hwdec: bool, volume: f64, speed: f64, af: &
             opts.push(("framedrop".into(), "decoder+vo".into()));
         }
         PlayMode::Window => {
+            #[cfg(target_os = "linux")]
+            opts.push(("vo".into(), "gpu,wlshm,x11".into()));
+            #[cfg(not(target_os = "linux"))]
             opts.push(("vo".into(), "gpu".into()));
             opts.push(("hwdec".into(), if hwdec { "auto-safe" } else { "no" }.into()));
             opts.push(("force-window".into(), "yes".into()));
+            // Allow full direct mouse (OSC seekbar/play/vol) & keyboard control on the video window itself.
+            opts.push(("osc".into(), "yes".into()));
+            opts.push(("osd-bar".into(), "yes".into()));
+            opts.push(("load-scripts".into(), "yes".into()));
+            opts.push(("input-default-bindings".into(), "yes".into()));
+            opts.push(("input-builtin-bindings".into(), "yes".into()));
+            opts.push(("input-vo-keyboard".into(), "yes".into()));
+            opts.push(("title".into(), "StreamTube Video".into()));
+            #[cfg(target_os = "linux")]
+            opts.push(("wayland-app-id".into(), "streamtube-video".into()));
         }
         PlayMode::Pip => {
+            #[cfg(target_os = "linux")]
+            opts.push(("vo".into(), "gpu,wlshm,x11".into()));
+            #[cfg(not(target_os = "linux"))]
             opts.push(("vo".into(), "gpu".into()));
             opts.push(("hwdec".into(), if hwdec { "auto-safe" } else { "no" }.into()));
             opts.push(("force-window".into(), "yes".into()));
@@ -174,6 +190,15 @@ fn build_mpv_options(mode: PlayMode, hwdec: bool, volume: f64, speed: f64, af: &
             opts.push(("ontop".into(), "yes".into()));
             opts.push(("autofit".into(), "480x270".into()));
             opts.push(("geometry".into(), "-24-24".into()));
+            opts.push(("osc".into(), "yes".into()));
+            opts.push(("osd-bar".into(), "yes".into()));
+            opts.push(("load-scripts".into(), "yes".into()));
+            opts.push(("input-default-bindings".into(), "yes".into()));
+            opts.push(("input-builtin-bindings".into(), "yes".into()));
+            opts.push(("input-vo-keyboard".into(), "yes".into()));
+            opts.push(("title".into(), "StreamTube Video".into()));
+            #[cfg(target_os = "linux")]
+            opts.push(("wayland-app-id".into(), "streamtube-video".into()));
         }
     }
     opts
@@ -539,6 +564,9 @@ pub fn run_queue(queue: Vec<QueueEntry>, opts: PlayOptions) -> Result<()> {
         let af = audio_filter(&eq_key, settings.normalize_volume, track.loudness_db);
         mpv.set("af", &af);
         mpv.set_flag("loop-file", loop_video);
+        if matches!(opts.mode, PlayMode::Window | PlayMode::Pip) {
+            mpv.set("title", &format!("StreamTube — {}", track.video.title));
+        }
 
         // Build loadfile options
         let mut load_opts = vec![
@@ -1011,9 +1039,16 @@ mod tests {
         assert!(audio.iter().any(|(k, v)| k == "vid" && v == "no"));
         assert!(audio.iter().any(|(k, v)| k == "vo" && v == "null"));
 
+        let win = build_mpv_options(PlayMode::Window, true, 100.0, 1.0, "");
+        assert!(win.iter().any(|(k, v)| k == "osc" && v == "yes"));
+        assert!(win.iter().any(|(k, v)| k == "input-default-bindings" && v == "yes"));
+        assert!(win.iter().any(|(k, v)| k == "input-vo-keyboard" && v == "yes"));
+
         let pip = build_mpv_options(PlayMode::Pip, true, 90.0, 1.25, "volume=-3.00dB");
         assert!(pip.iter().any(|(k, v)| k == "border" && v == "no"));
         assert!(pip.iter().any(|(k, v)| k == "ontop" && v == "yes"));
+        assert!(pip.iter().any(|(k, v)| k == "osc" && v == "yes"));
+        assert!(pip.iter().any(|(k, v)| k == "input-vo-keyboard" && v == "yes"));
         assert!(pip.iter().any(|(k, v)| k == "af" && v == "volume=-3.00dB"));
 
         let inline = build_mpv_options(PlayMode::Inline, true, 80.0, 1.0, "");
