@@ -1892,13 +1892,6 @@ impl PlayerSession {
             ("video-sync".into(), "audio".into()),
             ("framedrop".into(), "decoder+vo".into()),
         ];
-        if crate::core::ssh_audio::is_active() {
-            let ssh_ao = crate::core::ssh_audio::mpv_ao_options();
-            if !ssh_ao.is_empty() {
-                opts.retain(|(k, _)| k != "audio-device" && k != "audio-fallback-to-null");
-                opts.extend(ssh_ao);
-            }
-        }
         if store::mpv_http_proxy(&s.proxy) {
             opts.push(("http-proxy".into(), s.proxy.clone()));
         }

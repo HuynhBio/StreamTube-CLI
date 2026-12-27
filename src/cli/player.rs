@@ -145,13 +145,6 @@ fn build_mpv_options(mode: PlayMode, hwdec: bool, volume: f64, speed: f64, af: &
         ("volume".into(), format!("{volume:.0}")),
         ("speed".into(), format!("{speed:.2}")),
     ];
-    if crate::core::ssh_audio::is_active() {
-        let ssh_ao = crate::core::ssh_audio::mpv_ao_options();
-        if !ssh_ao.is_empty() {
-            opts.retain(|(k, _)| k != "audio-device" && k != "audio-fallback-to-null");
-            opts.extend(ssh_ao);
-        }
-    }
     if !af.is_empty() {
         opts.push(("af".into(), af.to_string()));
     }

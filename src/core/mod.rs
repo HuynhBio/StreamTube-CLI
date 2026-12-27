@@ -21,6 +21,5 @@ pub mod player;
 pub mod recommend;
 pub mod route;
 pub mod shortcuts;
-pub mod ssh_audio;
 pub mod store;
 
