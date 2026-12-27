@@ -32,6 +32,18 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub incognito: bool,
 
+    /// Stream audio over a loopback HTTP bridge (default port 9876) for remote SSH sessions.
+    /// Forward with `ssh -L 9876:127.0.0.1:9876 user@host`, then run `stube audio-recv` locally.
+    #[arg(
+        long,
+        global = true,
+        value_name = "PORT",
+        num_args = 0..=1,
+        default_missing_value = "9876",
+        env = "STREAMTUBE_SSH_AUDIO"
+    )]
+    pub ssh_audio: Option<u16>,
+
     /// Direct YouTube URL, video ID, channel URL, or playlist URL to open immediately
     #[arg(value_name = "URL_OR_ID")]
     pub target: Option<String>,
@@ -101,6 +113,10 @@ pub enum Command {
 
     /// Start a private LAN Cast receiver and print a scannable Unicode QR code
     Cast(CastArgs),
+
+    /// Receive & play live audio from a remote `stube --ssh-audio` session (via `ssh -L`)
+    #[command(name = "audio-recv", visible_alias = "recv")]
+    AudioRecv(AudioRecvArgs),
 
     /// Manage YouTube account login, browser cookies session, and channel profiles
     Auth(AuthArgs),
@@ -575,6 +591,20 @@ pub struct CastArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct AudioRecvArgs {
+    /// Custom stream URL (defaults to http://127.0.0.1:<port>/stream.wav)
+    pub url: Option<String>,
+
+    /// Local forwarded TCP port matching `ssh -L <port>:127.0.0.1:<port>`
+    #[arg(short = 'p', long, default_value_t = crate::core::ssh_audio::DEFAULT_PORT)]
+    pub port: u16,
+
+    /// Initial playback volume (0..150)
+    #[arg(short = 'v', long, default_value_t = 100)]
+    pub volume: u32,
+}
+
+#[derive(Args, Debug)]
 pub struct AuthArgs {
     #[command(subcommand)]
     pub action: Option<AuthAction>,
@@ -852,6 +882,18 @@ mod tests {
 
         let comp = Cli::try_parse_from(["stube", "completions", "powershell"]).unwrap();
         assert!(matches!(comp.command, Some(Command::Completions { shell: Shell::PowerShell })));
+
+        let ssh_default = Cli::try_parse_from(["stube", "--ssh-audio"]).unwrap();
+        assert_eq!(ssh_default.ssh_audio, Some(9876));
+
+        let ssh_custom = Cli::try_parse_from(["stube", "--ssh-audio", "9999", "watch", "dQw4w9WgXcQ", "--inline"]).unwrap();
+        assert_eq!(ssh_custom.ssh_audio, Some(9999));
+
+        let recv = Cli::try_parse_from(["stube", "audio-recv", "-p", "9999", "-v", "80"]).unwrap();
+        assert!(matches!(
+            recv.command,
+            Some(Command::AudioRecv(AudioRecvArgs { port: 9999, volume: 80, .. }))
+        ));
     }
 
     #[test]

@@ -108,6 +108,13 @@ pub fn run_tui(initial_incognito: bool) -> Result<()> {
     let bus_rx = events::subscribe();
 
     let mut app = TuiApp::new(work_tx, initial_incognito);
+    if let Some(port) = crate::core::ssh_audio::active_port() {
+        app.push_toast(
+            format!("🔊 SSH Audio Bridge: 127.0.0.1:{port} (ssh -L {port}:127.0.0.1:{port})"),
+            Vec::new(),
+            Duration::from_secs(6),
+        );
+    }
 
     let guard = TerminalGuard::enter()?;
     let mut terminal: Terminal<CrosstermBackend<Stdout>> =

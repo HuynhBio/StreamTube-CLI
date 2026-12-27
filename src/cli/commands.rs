@@ -7,11 +7,11 @@ use super::output::{
 };
 use super::player::{PlayMode, PlayOptions, QueueEntry, run_queue};
 use super::{
-    AuthAction, AuthArgs, CastArgs, ChannelArgs, ChannelTabArg, Cli, Command, ConfigAction,
-    ConfigArgs, DownloadArgs, ExportArgs, ExportKind, ImportArgs, ImportFormat, InfoArgs,
-    ListenArgs, MusicIdArgs, OfflineAction, OfflineArgs, PlaylistArgs, ProfileAction, SearchArgs,
-    SearchDate, SearchDuration, SearchKind, SearchSort, ShortsArgs, SubsAction, SubsArgs,
-    TranscriptFormat, TranslateArgs, WatchArgs,
+    AudioRecvArgs, AuthAction, AuthArgs, CastArgs, ChannelArgs, ChannelTabArg, Cli, Command,
+    ConfigAction, ConfigArgs, DownloadArgs, ExportArgs, ExportKind, ImportArgs, ImportFormat,
+    InfoArgs, ListenArgs, MusicIdArgs, OfflineAction, OfflineArgs, PlaylistArgs, ProfileAction,
+    SearchArgs, SearchDate, SearchDuration, SearchKind, SearchSort, ShortsArgs, SubsAction,
+    SubsArgs, TranscriptFormat, TranslateArgs, WatchArgs,
 };
 use crate::core::ai_detect;
 use crate::core::api::innertube::{self, ResolvedUrl, SearchFilter};
@@ -42,7 +42,21 @@ pub fn dispatch(cli: Cli) -> Result<()> {
     }
     let out = OutputConfig::new(cli.json, cli.no_color);
 
-    match cli.command {
+    let wants_bridge = cli.ssh_audio.is_some()
+        && !matches!(
+            cli.command,
+            Some(Command::AudioRecv(_) | Command::Completions { .. })
+        );
+    if wants_bridge && let Some(port) = cli.ssh_audio {
+        let bound = crate::core::ssh_audio::start(port)?;
+        if !out.json && cli.command.is_some() {
+            eprintln!(
+                "🔊 SSH Audio Bridge active on http://127.0.0.1:{bound}/ (forward via `ssh -L {bound}:127.0.0.1:{bound} user@host`, then run `stube audio-recv -p {bound}`)"
+            );
+        }
+    }
+
+    let res = match cli.command {
         Some(Command::Search(args)) => cmd_search(args, out),
         Some(Command::Info(args)) => cmd_info(args, out),
         Some(Command::Watch(args)) => cmd_watch(args, out),
@@ -56,6 +70,7 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Some(Command::MusicId(args)) => cmd_music_id(args, out),
         Some(Command::Translate(args)) => cmd_translate(args, out),
         Some(Command::Cast(args)) => cmd_cast(args, out),
+        Some(Command::AudioRecv(args)) => cmd_audio_recv(args, out),
         Some(Command::Auth(args)) => cmd_auth(args, out),
         Some(Command::Import(args)) => cmd_import(args, out),
         Some(Command::Export(args)) => cmd_export(args, out),
@@ -71,7 +86,157 @@ pub fn dispatch(cli: Cli) -> Result<()> {
                 crate::tui::run(cli.incognito)
             }
         }
+    };
+    if wants_bridge {
+        crate::core::ssh_audio::shutdown();
     }
+    res
+}
+
+/// `stube audio-recv [URL] [-p PORT]` — low-latency local audio receiver for a remote
+/// `stube --ssh-audio` session forwarded via `ssh -L <port>:127.0.0.1:<port> user@host`.
+fn cmd_audio_recv(args: AudioRecvArgs, out: OutputConfig) -> Result<()> {
+    use crate::core::player::mpv::{Mpv, MpvEvent};
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+
+    if !crate::core::player::mpv::available() {
+        bail!("libmpv is required for `stube audio-recv`. Install mpv / libmpv-2.dll, or open http://127.0.0.1:{}/ in your browser.", args.port);
+    }
+
+    let url = args
+        .url
+        .unwrap_or_else(|| crate::core::ssh_audio::stream_url_for_port(args.port));
+    let mut volume = args.volume.clamp(0, 150) as f64;
+    let mut muted = false;
+
+    if out.json {
+        return out.print_json(&sjson!({
+            "mode": "audio-recv",
+            "url": url,
+            "port": args.port,
+        }));
+    }
+
+    let (tx, rx) = crossbeam_channel::unbounded::<MpvEvent>();
+    let vol_s = format!("{volume:.0}");
+    let opts: Vec<(&str, &str)> = vec![
+        ("vid", "no"),
+        ("vo", "null"),
+        ("terminal", "no"),
+        ("idle", "yes"),
+        ("cache", "no"),
+        ("demuxer-lavf-probesize", "32768"),
+        ("demuxer-lavf-analyzeduration", "0.1"),
+        ("audio-buffer", "0.05"),
+        ("network-timeout", "15"),
+        ("audio-device", "auto"),
+        ("audio-fallback-to-null", "yes"),
+        ("volume", &vol_s),
+        ("volume-max", "150"),
+    ];
+    let mpv = Mpv::new_native(&opts, move |ev| {
+        let _ = tx.send(ev);
+    })?;
+
+    println!(
+        "{} Connecting to SSH Audio Bridge: {}",
+        out.bold("🔊"),
+        out.cyan(&url)
+    );
+    println!("   Keys: [Space/m] Mute  [↑/↓] Volume  [r] Reconnect  [q / Ctrl+C] Quit");
+
+    let raw_ok = std::io::stdin().is_terminal() && enable_raw_mode().is_ok();
+    let _ = mpv.command(&["loadfile", &url, "replace"]);
+
+    let mut reconnect_at: Option<std::time::Instant> = None;
+    let mut connected = false;
+
+    loop {
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                MpvEvent::FileLoaded => {
+                    connected = true;
+                    reconnect_at = None;
+                    let mut stdout = std::io::stdout();
+                    let _ = write!(
+                        stdout,
+                        "\r\x1b[2K{} Live audio connected (Vol: {:.0}%{})",
+                        out.green("●"),
+                        volume,
+                        if muted { " MUTED" } else { "" }
+                    );
+                    let _ = stdout.flush();
+                }
+                MpvEvent::EndFile { .. } => {
+                    connected = false;
+                    reconnect_at = Some(std::time::Instant::now() + Duration::from_secs(2));
+                    let mut stdout = std::io::stdout();
+                    let _ = write!(
+                        stdout,
+                        "\r\x1b[2K{} Waiting for remote `stube --ssh-audio` stream… (retrying every 2s)",
+                        out.dim("◌")
+                    );
+                    let _ = stdout.flush();
+                }
+                MpvEvent::Shutdown => break,
+                _ => {}
+            }
+        }
+
+        if let Some(at) = reconnect_at
+            && std::time::Instant::now() >= at
+        {
+            reconnect_at = None;
+            let _ = mpv.command(&["loadfile", &url, "replace"]);
+        }
+
+        if event::poll(Duration::from_millis(80)).unwrap_or(false)
+            && let Ok(Event::Key(k)) = event::read()
+            && k.kind == KeyEventKind::Press
+        {
+            match (k.code, k.modifiers) {
+                (KeyCode::Char('q'), _)
+                | (KeyCode::Esc, _)
+                | (KeyCode::Char('c'), KeyModifiers::CONTROL) => break,
+                (KeyCode::Char(' '), _) | (KeyCode::Char('m'), _) => {
+                    muted = !muted;
+                    mpv.set_flag("mute", muted);
+                }
+                (KeyCode::Up, _) => {
+                    volume = (volume + 5.0).min(150.0);
+                    mpv.set_f64("volume", volume);
+                }
+                (KeyCode::Down, _) => {
+                    volume = (volume - 5.0).max(0.0);
+                    mpv.set_f64("volume", volume);
+                }
+                (KeyCode::Char('r'), _) => {
+                    reconnect_at = None;
+                    let _ = mpv.command(&["loadfile", &url, "replace"]);
+                }
+                _ => {}
+            }
+            if connected {
+                let mut stdout = std::io::stdout();
+                let _ = write!(
+                    stdout,
+                    "\r\x1b[2K{} Live audio connected (Vol: {:.0}%{})",
+                    out.green("●"),
+                    volume,
+                    if muted { " MUTED" } else { "" }
+                );
+                let _ = stdout.flush();
+            }
+        }
+    }
+
+    if raw_ok {
+        let _ = disable_raw_mode();
+    }
+    println!();
+    drop(mpv);
+    Ok(())
 }
 
 /// `stube info <URL_OR_ID> [--json]` — inspects full video metadata, streams, captions,
